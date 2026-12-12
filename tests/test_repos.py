@@ -1,0 +1,141 @@
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+
+import pytest
+
+from liniennetz.data.repos import CommitNotFound, checkout, commit_time, github_url, show_file
+
+def make_repo(tmp_path):
+    src = tmp_path / "src"
+    src.mkdir()
+    def git(*args):
+        subprocess.run(["git", "-C", str(src), *args], check=True, capture_output=True)
+    git("init", "-q"); git("config", "user.email", "t@t"); git("config", "user.name", "t")
+    (src / "a.py").write_text("x = 1\n"); git("add", "."); git("commit", "-qm", "one")
+    first = subprocess.run(["git", "-C", str(src), "rev-parse", "HEAD"],
+                           capture_output=True, text=True, check=True).stdout.strip()
+    (src / "a.py").write_text("x = 2\n"); git("commit", "-qam", "two")
+    return src.as_uri(), first
+
+def test_checkout_is_a_git_tree_at_commit(tmp_path):
+    url, first = make_repo(tmp_path)
+    root = checkout(url, first, tmp_path / "cache")
+    assert (root / "a.py").read_text() == "x = 1\n"
+    assert (root / ".git").exists()
+
+def test_checkout_is_idempotent(tmp_path):
+    url, first = make_repo(tmp_path)
+    assert checkout(url, first, tmp_path / "cache") == checkout(url, first, tmp_path / "cache")
+
+def test_show_file_and_commit_time(tmp_path):
+    url, first = make_repo(tmp_path)
+    assert show_file(url, first, "a.py", tmp_path / "cache") == "x = 1\n"
+    assert show_file(url, first, "missing.py", tmp_path / "cache") is None
+    assert commit_time(url, first, tmp_path / "cache") > 0
+
+# Beyond the plan's tests: github_url, the controller rulings, killed clones, non-UTF-8 files.
+
+def test_github_url():
+    assert github_url("facebookresearch/hydra") == "https://github.com/facebookresearch/hydra.git"
+
+def git_in(repo, *args):
+    return subprocess.run(["git", "-C", str(repo), *args],
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+def test_checkout_rebuilds_tree_without_marker(tmp_path):
+    url, first = make_repo(tmp_path)
+    root = checkout(url, first, tmp_path / "cache")
+    # As left behind by a run that was killed while checking out:
+    (root / ".liniennetz-ok").unlink()
+    (root / "a.py").write_text("half written\n")
+    (root / "stray.py").write_text("x = 0\n")
+    assert checkout(url, first, tmp_path / "cache") == root
+    assert (root / "a.py").read_text() == "x = 1\n"
+    assert not (root / "stray.py").exists()
+    assert git_in(root, "rev-parse", "HEAD") == first
+    assert git_in(root, "status", "--porcelain", "--untracked-files=no") == ""
+    assert (root / ".liniennetz-ok").exists()
+
+def test_commit_missing_from_mirror_is_fetched_and_pinned(tmp_path):
+    url, first = make_repo(tmp_path)
+    caches = [tmp_path / f"cache{i}" for i in range(3)]
+    for cache in caches:
+        assert show_file(url, first, "a.py", cache) == "x = 1\n"  # creates the mirror
+    src = tmp_path / "src"
+    (src / "a.py").write_text("x = 3\n")
+    git_in(src, "commit", "-qam", "three")
+    third = git_in(src, "rev-parse", "HEAD")
+    assert show_file(url, third, "a.py", caches[0]) == "x = 3\n"
+    assert commit_time(url, third, caches[1]) > 0
+    assert (checkout(url, third, caches[2]) / "a.py").read_text() == "x = 3\n"
+    for cache in caches:
+        mirror = cache / "mirrors" / f"{tmp_path.name}__src.git"
+        assert git_in(mirror, "rev-parse", f"refs/liniennetz/{third}") == third
+
+def test_unknown_commit(tmp_path):
+    url, _ = make_repo(tmp_path)
+    cache = tmp_path / "cache"
+    unknown = "0123456789abcdef0123456789abcdef01234567"
+    assert show_file(url, unknown, "a.py", cache) is None
+    for call in (checkout, commit_time):
+        with pytest.raises(CommitNotFound) as info:
+            call(url, unknown, cache)
+        assert url in str(info.value) and unknown in str(info.value)
+    assert not list(cache.glob("trees/*"))
+
+def test_killed_mirror_clone_is_redone(tmp_path, monkeypatch):
+    url, first = make_repo(tmp_path)
+    cache = tmp_path / "cache"
+    run = subprocess.run
+
+    class Killed(Exception):
+        pass
+
+    def clone_killed_after_init(cmd, **kwargs):
+        if cmd[1:3] == ["clone", "--bare"]:
+            run(["git", "init", "-q", "--bare", cmd[-1]], check=True, capture_output=True)
+            raise Killed
+        return run(cmd, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", clone_killed_after_init)
+        with pytest.raises(Killed):
+            checkout(url, first, cache)
+    assert (checkout(url, first, cache) / "a.py").read_text() == "x = 1\n"
+    assert [p.name for p in (cache / "mirrors").iterdir()] == [f"{tmp_path.name}__src.git"]
+
+def test_parallel_calls_clone_fetch_and_build_once(tmp_path, monkeypatch):
+    url, first = make_repo(tmp_path)
+    src, cache = tmp_path / "src", tmp_path / "cache"
+    second = git_in(src, "rev-parse", "HEAD")
+    commands = []
+    run = subprocess.run
+    def recording_run(cmd, **kwargs):
+        commands.append(" ".join(map(str, cmd)))
+        return run(cmd, **kwargs)
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    def count(part):
+        return sum(part in command for command in commands)
+
+    commits = [first, second] * 8
+    with ThreadPoolExecutor(len(commits)) as pool:
+        roots = list(pool.map(lambda commit: checkout(url, commit, cache), commits))
+    assert len(set(roots)) == 2
+    assert [git_in(root, "rev-parse", "HEAD") for root in roots] == commits
+    assert (count("git clone --bare "), count("git clone --shared ")) == (1, 2)
+
+    (src / "a.py").write_text("x = 3\n")
+    git_in(src, "commit", "-qam", "three")
+    third = git_in(src, "rev-parse", "HEAD")
+    with ThreadPoolExecutor(16) as pool:
+        texts = list(pool.map(lambda _: show_file(url, third, "a.py", cache), range(16)))
+    assert texts == ["x = 3\n"] * 16
+    assert count(" fetch origin ") == 1
+
+def test_show_file_is_none_for_file_that_is_not_utf8(tmp_path):
+    url, _ = make_repo(tmp_path)
+    src = tmp_path / "src"
+    (src / "latin.py").write_bytes("s = 'Grüße'\n".encode("latin-1"))
+    git_in(src, "add", "latin.py")
+    git_in(src, "commit", "-qm", "latin-1")
+    assert show_file(url, git_in(src, "rev-parse", "HEAD"), "latin.py", tmp_path / "cache") is None
