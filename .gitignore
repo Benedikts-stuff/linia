@@ -7,13 +7,11 @@ __pycache__/
 /build/
 /dist/
 
-# Laufdaten und Repo-Cache (nicht im Git) – außer Testliste und Hash
-/cache/
-/data/*
-!/data/phase0/
-/data/phase0/*
-!/data/phase0/SHA256SUMS
-!/data/phase0/tasks.jsonl
+# Laufdaten und Repo-Cache (nicht im Git) – außer Hashes und Vorregistrierung
+cache/
+data/phase0/*
+!data/phase0/SHA256SUMS
+!data/phase0/preregistration.md
 
 # Werkzeuge
 .aider*
