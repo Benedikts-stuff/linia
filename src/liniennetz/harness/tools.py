@@ -9,7 +9,7 @@ import json
 import re
 import shutil
 import subprocess
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +79,7 @@ class Toolbox:
 
     def __init__(self, repo_root: Path, graph: CodeGraph, m: StationMap | None,
                  tracker: PositionTracker | None) -> None:
+        # absolute also for Jedi: under a relative project path jedi 0.20.2 raises KeyError for dotted names
         self._root = repo_root.resolve()
         self._graph = graph
         self._map = m
@@ -165,13 +166,23 @@ class Toolbox:
         return [nid for nid in same_name if f".{_dotted_name(self._graph.nodes[nid])}".endswith(f".{symbol}")]
 
     def _definitions(self, symbol: str) -> str:
-        """Definitions in the repo that Jedi's project search finds for symbol, e.g. classes and modules."""
+        """Definitions in the repo that Jedi's project search finds for symbol, e.g. classes and modules.
+
+        An error inside Jedi never reads as "nothing found": without finds in the repo it is the error of the
+        call, after finds it follows them as the last line "Fehler: …".
+        """
         locations: list[str] = []
-        for name in _jedi_search(self._root, symbol):
-            if (location := self._location(name)) is not None and location not in locations:
-                locations.append(location)
-                if len(locations) == _JUMP_MAX_HITS:
-                    break
+        try:
+            for name in jedi.Project(self._root).search(symbol):
+                if (location := self._location(name)) is not None and location not in locations:
+                    locations.append(location)
+                    if len(locations) == _JUMP_MAX_HITS:
+                        break
+        except Exception as error:  # e.g. one file Jedi cannot handle: the finds until then still reach the model
+            failure = f"Jedi-Suche fehlgeschlagen: {str(error) or type(error).__name__}"
+            if not locations:
+                raise ToolError(failure) from None
+            return "\n".join([f"Fundstellen von {symbol}:", *locations, f"Fehler: {failure}"])
         if not locations:
             return f"Keine Definition gefunden: {symbol}"
         return "\n".join([f"Fundstellen von {symbol}:", *locations])
@@ -300,18 +311,6 @@ def _listing(label: str, items: list[str], limit: int) -> str:
         return f"{label}: {_NONE}"
     rest = f" (und {len(items) - limit} weitere)" if len(items) > limit else ""
     return f"{label}: {', '.join(items[:limit])}{rest}"
-
-
-def _jedi_search(root: Path, symbol: str) -> Iterator[jedi.api.classes.Name]:
-    """Names from Jedi's project search; an error inside Jedi ends the search like the last name.
-
-    root must be absolute: under a relative project path, jedi 0.20.2 raises KeyError for dotted names
-    such as "paket.modul".
-    """
-    try:
-        yield from jedi.Project(root).search(symbol)
-    except Exception:  # Jedi's fault, not the model's: the model sees what was found until then
-        return
 
 
 def _dotted_name(node: FunctionNode) -> str:

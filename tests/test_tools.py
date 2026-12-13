@@ -52,6 +52,7 @@ def test_antworte_ends_the_run():
 
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from liniennetz.config import OPEN_MAX_LINES, POSITION_SNAP_DEPTH, SEARCH_MAX_HITS, STATION_MAX_CODE_LINES
 from liniennetz.graph.build import build_graph
 from liniennetz.graph.model import CodeGraph, FunctionNode
@@ -259,17 +260,33 @@ def test_springe_finds_dotted_class_names_also_from_a_relative_repo_root(monkeyp
     assert springe(box, "shop.service.OrderService") == (
         "Fundstellen von shop.service.OrderService:\nshop/service.py:4 class OrderService", False)
 
-def test_springe_counts_an_error_of_jedi_as_no_hit(monkeypatch):
-    class FailingProject:  # as jedi 0.20.2 does for a dotted name under a relative project path
+JEDI_IN_REPO = SimpleNamespace(module_path=FIX / "shop" / "service.py", line=4, type="class", name="OrderService")
+JEDI_OUT_OF_REPO = SimpleNamespace(module_path=Path(json.__file__), line=1, type="module", name="json")
+
+def failing_jedi_project(finds, error):
+    """Stand-in for jedi.Project whose search yields finds and then raises error."""
+    class Project:
         def __init__(self, path):
             pass
 
         def search(self, string):
-            raise KeyError(string)
-            yield
+            yield from finds
+            raise error
+    return Project
 
-    monkeypatch.setattr(tools.jedi, "Project", FailingProject)
-    assert springe(make_box(False), "OrderService") == ("Keine Definition gefunden: OrderService", False)
+@pytest.mark.parametrize("finds", [[], [JEDI_OUT_OF_REPO]])
+@pytest.mark.parametrize("error, text", [(KeyError("OrderService"), "'OrderService'"),  # as for a relative root
+                                         (RuntimeError(), "RuntimeError")])
+def test_springe_reports_an_error_of_jedi_without_finds_in_the_repo_as_an_error(monkeypatch, finds, error, text):
+    monkeypatch.setattr(tools.jedi, "Project", failing_jedi_project(finds, error))
+    assert springe(make_box(False), "OrderService") == (f"Fehler: Jedi-Suche fehlgeschlagen: {text}", False)
+
+def test_springe_keeps_the_finds_of_jedi_before_an_error_and_names_the_error_last(monkeypatch):
+    monkeypatch.setattr(tools.jedi, "Project",
+                        failing_jedi_project([JEDI_IN_REPO, JEDI_OUT_OF_REPO], KeyError("OrderService")))
+    assert springe(make_box(), "OrderService") == ("\n".join([
+        "Fundstellen von OrderService:", "shop/service.py:4 class OrderService",
+        "Fehler: Jedi-Suche fehlgeschlagen: 'OrderService'", NOWHERE]), False)
 
 @pytest.mark.parametrize("given", ["S1", "s1", "1", 1, "◉S1", " S1 "])
 def test_station_accepts_id_variants(given):
