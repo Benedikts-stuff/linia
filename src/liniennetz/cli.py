@@ -33,17 +33,17 @@ from liniennetz.data.repos import CommitNotFound, checkout, commit_time, github_
 from liniennetz.data.select import Selection, select_tasks, subsample, write_selection
 from liniennetz.data.tasks import Task, load_swe_gym, load_tasks_jsonl, save_tasks_jsonl
 from liniennetz.eval.gate import G0Result, g0_decision
-from liniennetz.eval.report import build_report
+from liniennetz.eval.report import G0Basis, build_report
 from liniennetz.graph.resolve import EdgeCheck, jedi_edge_check
 from liniennetz.harness.agent import prompt_hash, system_prompt
-from liniennetz.harness.llm import ServerDown, engine_marker, llama_token_counter
+from liniennetz.harness.llm import ServerDown, ServerTokenCounter, engine_marker, llama_token_counter
 from liniennetz.harness.log import RunLogger
 from liniennetz.maps.aider_map import aider_version
 from liniennetz.pipeline import (MAP_KINDS, PAST_MAP, Meter, Workdir, agreement, append_jsonl,
                                  build_k3_maps, build_map_file, build_task_graph, check_health, coverage_of_task,
                                  evaluate_run, label_target, load_context, logged_prompt, logged_result, make_client,
                                  maps_sha256, named_sha256, preregistration_text, probe_tools, read_json, read_jsonl,
-                                 read_preregistration, round_robin, run_condition, server_props, sha256_file,
+                                 read_preregistration, round_robin, run_condition, run_map, server_props, sha256_file,
                                  sha256_path, stale_logs, task_fixes, write_json, write_jsonl)
 
 SERVER_DOWN = "Serverausfall: Lauf abgebrochen; ein neuer Start setzt fort."  # marker line for rig/night.sh
@@ -51,6 +51,7 @@ _SPLITS = ("dev", "test", "reserve_a", "reserve_b")
 _FROZEN_SPLITS = ("test", "reserve_a", "reserve_b")  # run only after the freeze
 _MAPPED_SPLITS = ("dev", "test", "reserve_a")
 _MAPLESS = "K0"
+_G0_CONDITIONS = ("K1", "K3", "K4")
 _SUBSAMPLES = {"K0": K0_SUBSAMPLE, "K4s": K4S_SUBSAMPLE}  # conditions that run on part of the test split
 _BLOCK = 10  # tasks per block of run, so that partial results stay paired
 _COUNT_PROBE = "Liniennetz"  # counted once to find the counter's endpoint
@@ -286,13 +287,15 @@ def cmd_check_determinism(args: argparse.Namespace) -> int:
     check_health(args.server)
     count = llama_token_counter(args.server)
     llm = make_client(args.server, _protocol(args), _effort(_effort_name(args)))
+    recorded = _run_settings(args.server, _protocol(args), _effort_name(args), count)
     ctx = {task.instance_id: load_context(wd, args.cache, task, ()) for task in tasks}
     folders = [wd.root / "runs" / "determinism" / name for name in ("a", "b")]
     if args.force:
         for folder in folders:
             shutil.rmtree(folder, ignore_errors=True)
     marker = partial(engine_marker, args.server)
-    first, second = (run_condition("K0", tasks, ctx, llm, folder, count, marker=marker) for folder in folders)
+    first, second = (run_condition("K0", tasks, ctx, llm, folder, count, marker=marker, settings=recorded)
+                     for folder in folders)
     print(f"Übereinstimmung von K0 auf {len(tasks)} Dev-Aufgaben: {agreement(first, second):.2f}")
     return 0
 
@@ -338,9 +341,10 @@ def cmd_freeze(args: argparse.Namespace) -> int:
 def cmd_run(args: argparse.Namespace) -> int:
     """Agent runs of one condition or all, in blocks of _BLOCK tasks taken in turns over the repos.
 
-    A finished log counts only if its run used the current prompt. On dev, logs of another prompt run again, and
-    --force deletes the logs of the chosen tasks and conditions first (after a change that the prompt hash does not
-    show, such as one of the harness or the map format). On test and the reserves a finished run is never repeated:
+    A finished log counts only if its run used the current prompt. On dev, logs of another prompt run again, and so do
+    logs of another map text, tool protocol, reasoning effort, token counter or server model path (Ruling 71); --force
+    deletes the logs of the chosen tasks and conditions first (after a change that neither shows, such as one of the
+    harness). On test and the reserves a finished run is never repeated:
     run refuses --force, logs of another prompt, and logs of an earlier freeze (_require_own_runs); after a new freeze
     all runs start over in a fresh folder. There run also refuses maps other than the frozen ones (Ruling 40).
     """
@@ -368,6 +372,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     if frozen is not None:
         _check_counter(frozen, count.endpoint)
     llm = make_client(args.server, settings.tool_protocol, _effort(settings.reasoning_effort))
+    recorded = _run_settings(args.server, settings.tool_protocol, settings.reasoning_effort, count)
     marker = partial(engine_marker, args.server)
     statuses: dict[str, Counter[str]] = {condition: Counter() for condition in conditions}
 
@@ -381,7 +386,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         for condition in conditions:
             if block_tasks := [task for task in block if task.instance_id in members[condition]]:
                 records = run_condition(condition, block_tasks, ctx, llm, wd.runs(args.split), count,
-                                        workers=settings.workers, marker=marker)
+                                        workers=settings.workers, marker=marker, settings=recorded,
+                                        redo_changed=frozen is None)
                 statuses[condition].update(record["status"] for record in records)
                 done.append(f"{condition} {len(records)}")
         print(f"Block {number}/{len(blocks)}: {', '.join(done)}", flush=True)
@@ -397,7 +403,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 
     Only logs whose run used the reported prompt (the frozen one, else the current one) count. On dev the others are
     left out and named in the metadata (run starts them again); on test and the reserves they, and logs of an
-    earlier freeze, are refused.
+    earlier freeze, are refused. G0's basis counts every task of the reported splits, so each needs its labels.
     """
     wd = Workdir(args.work)
     splits = [args.split, *(["reserve_a"] if args.with_reserve and args.split != "reserve_a" else [])]
@@ -411,7 +417,10 @@ def cmd_report(args: argparse.Namespace) -> int:
         if split in _FROZEN_SPLITS:
             _require_own_runs(wd, split)
         other: list[Path] = []
-        for task in _split_tasks(wd, (split,)):
+        tasks = _split_tasks(wd, (split,))
+        _require(wd.labels_file, tasks, "Labels", "liniennetz labels")  # G0's basis counts every task (Ruling 67)
+        for task in tasks:
+            hard[task.instance_id] = wd.labels(task.instance_id).hard
             logs = {c: wd.runs(split) / c / f"{task.instance_id}.jsonl" for c in CONDITIONS}
             finished = {c: log for c, log in logs.items() if RunLogger.finished(log)}
             current = {c: log for c, log in finished.items() if logged_prompt(log) == prompt}
@@ -419,15 +428,17 @@ def cmd_report(args: argparse.Namespace) -> int:
             stale.update(c for c in finished if c not in current)
             if current:
                 context = load_context(wd, args.cache, task, ())
-                hard[task.instance_id], repo_of[task.instance_id] = context.labels.hard, task.repo
+                repo_of[task.instance_id] = task.repo
                 for condition, log in current.items():
+                    m = run_map(wd, condition, task.instance_id, context.graph, log)
                     records[condition].append(evaluate_run(logged_result(log), context.labels, context.root,
-                                                           context.graph))
+                                                           context.graph, m))
         if other and split in _FROZEN_SPLITS:
             raise _other_prompt(split, wd.runs(split), other, prompt)
-    g0, basis = _g0(records, hard, frozen.get("primary", "all"))
+    provisional = any(split in _FROZEN_SPLITS for split in splits)  # while runs are missing there
+    g0, basis = _g0(records, hard, frozen.get("primary", "all"), provisional)
     text = build_report(dict(records), hard, g0, repo_of,
-                        _report_meta(wd, splits, frozen, prompt, records, basis, stale))
+                        _report_meta(wd, splits, frozen, prompt, records, basis, stale), basis)
     (wd.root / "report.md").write_text(text, encoding="utf-8")
     print(text, end="")
     return 0
@@ -547,6 +558,16 @@ def _settings(args: argparse.Namespace, frozen: dict[str, str] | None) -> _Setti
         return _Settings(_protocol(args), _effort_name(args), args.workers or 1)
     return _Settings(_frozen(frozen, "tool_protocol"), _frozen(frozen, "reasoning_effort"),
                      int(_frozen(frozen, "workers")))
+
+
+def _run_settings(server: str, tool_protocol: str, reasoning_effort: str, count: ServerTokenCounter) -> dict[str, Any]:
+    """What the start event of each run records and dev compares before it keeps a finished run (Ruling 71): tool
+    protocol, reasoning effort (as on the command line), the token counter's endpoint and the server's model path from
+    /props, None if it gives none."""
+    count(_COUNT_PROBE)  # the endpoint is known after the first count
+    model_path = server_props(server).get("model_path")
+    return {"tool_protocol": tool_protocol, "reasoning_effort": reasoning_effort, "token_counter": count.endpoint,
+            "server_model_path": str(model_path) if model_path else None}
 
 
 def _guard(args: argparse.Namespace, wd: Workdir, split: str) -> dict[str, str]:
@@ -1005,17 +1026,19 @@ def _graph_stats(wd: Workdir, tasks: list[Task]) -> list[dict]:
     return [last[task.instance_id] for task in tasks if task.instance_id in last]
 
 
-def _g0(records: dict[str, list[dict]], hard: dict[str, bool], primary: str) -> tuple[G0Result | None, str]:
-    """G0 on the tasks that K1, K3 and K4 all ran (with primary hard: only the hard ones), and its basis.
+def _g0(records: dict[str, list[dict]], hard: dict[str, bool], primary: str,
+        frozen: bool) -> tuple[G0Result | None, G0Basis]:
+    """G0 on the tasks that K1, K3 and K4 all ran, and its basis among the tasks of hard (all reported tasks; with
+    primary hard, only the hard ones). On a frozen split the verdict is provisional while any of these lacks a run.
 
-    None without a hard task among them.
+    No verdict without a hard task among the common ones.
     """
-    hits = {c: {record["instance_id"]: record["acc5"] for record in records.get(c, ())} for c in ("K1", "K3", "K4")}
-    common = sorted(hits["K1"].keys() & hits["K3"].keys() & hits["K4"].keys())
+    hits = {c: {record["instance_id"]: record["acc5"] for record in records.get(c, ())} for c in _G0_CONDITIONS}
     hard_only = primary == "hard"
-    if hard_only:
-        common = [iid for iid in common if hard[iid]]
-    basis = f"{len(common)} gemeinsame Aufgaben von K1, K3 und K4" + (", nur schwere Fälle" if hard_only else "")
+    tasks = sorted(iid for iid, is_hard in hard.items() if is_hard or not hard_only)
+    common = [iid for iid in tasks if all(iid in hits[c] for c in _G0_CONDITIONS)]
+    missing = {c: sum(iid not in hits[c] for iid in tasks) for c in _G0_CONDITIONS}
+    basis = G0Basis(len(common), len(tasks), missing, frozen and any(missing.values()), hard_only)
     mask = [hard[iid] for iid in common]  # all True with primary hard: G0 decides on the hard cases alone
     if not any(mask):
         return None, basis
@@ -1024,7 +1047,7 @@ def _g0(records: dict[str, list[dict]], hard: dict[str, bool], primary: str) -> 
 
 
 def _report_meta(wd: Workdir, splits: list[str], frozen: dict[str, str], prompt: str, records: dict[str, list[dict]],
-                 basis: str, stale: Counter[str]) -> dict[str, str]:
+                 basis: G0Basis, stale: Counter[str]) -> dict[str, str]:
     """Metadata of the report: the preregistration (without one, the current commit), prompt (the hash of the prompt
     that the evaluated runs used), the split hashes, the G0 basis, the sources of the K1 maps and the logs of
     another prompt that were left out."""
@@ -1035,7 +1058,8 @@ def _report_meta(wd: Workdir, splits: list[str], frozen: dict[str, str], prompt:
                               + " (anderer Prompt, nicht ausgewertet; `liniennetz run` startet sie neu)")
     for split in splits:
         meta.setdefault(f"{split}_sha256", sha256_file(wd.tasks_file(split)))
-    meta |= {"splits": "+".join(splits), "g0_basis": basis}
+    meta |= {"splits": "+".join(splits), "g0_basis": f"{basis.tasks} gemeinsame Aufgaben von K1, K3 und K4"
+                                                     + (", nur schwere Fälle" if basis.hard_only else "")}
     k1_maps = [wd.map_file("K1", record["instance_id"]) for record in records.get("K1", ())]
     if sources := Counter(read_json(path).get("source", "?") for path in k1_maps if path.exists()):
         meta["k1_source"] = ", ".join(f"{source} {n}" for source, n in sorted(sources.items()))

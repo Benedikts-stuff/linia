@@ -19,6 +19,7 @@ from liniennetz.devtools import mock_server
 from liniennetz.graph.build import build_graph
 from liniennetz.harness.llm import FakeLLM, LLMReply
 from liniennetz.maps.aider_map import AiderRanking, RankedTag
+from liniennetz.maps.model import build_map
 from liniennetz.pipeline import Workdir, build_k3_maps, run_condition, write_json
 from liniennetz.rig import checks
 from tests.helpers import FIX, reply_tool, words
@@ -229,29 +230,56 @@ def test_k3_selections_compare_the_stations_of_each_bucket_with_k(tmp_path, caps
 # --- pilot (runbook section 6) ---
 
 def test_pilot_counts_per_condition_what_the_harness_logs(tmp_path, capsys):
-    wd = workdir(tmp_path / "work", {})
     task, ctx = Task("t1", "o/shop", "c", ISSUE, ""), context()
-    answer = reply_tool("antworte", {"funktionen": ["apply_discount"], "begruendung": ["x"]})
+    wd = workdir(tmp_path / "work", {"dev": [task]})
+    write_json(wd.graph_file("t1"), ctx["t1"].graph.to_json())
+    write_json(wd.map_file("K4", "t1"), {**ctx["t1"].maps["K4"].to_json(), "tokens": 0})
+    answer = reply_tool("antworte", {"funktionen": ["apply_discount", "S4", "kaputt"], "begruendung": ["x"]})
     cut = {"cached_tokens": 0, "strata_unread_tool_markup": [{"tool": "suche", "reason": "cut_off"}]}
     replies = [
-        LLMReply(None, (), 900, 1024, "length", None, cut),  # step 1: cut off inside a tool call
+        LLMReply(None, (), 900, 1024, "length", None, cut),  # step 1: cut off inside a tool call, so without one
         RuntimeError("Error code: 500 - kaputt"),  # a failed call (llm_error), no step
         replace(reply_tool("zaubere", {}), meta={"cached_tokens": 0}),  # step 2: the cache was lost; "Fehler: …"
-        replace(answer, meta={"cached_tokens": 50}),  # step 3
+        replace(answer, meta={"cached_tokens": 50}),  # step 3: S4 and kaputt are unreadable without a map
     ]
     run_condition("K0", [task], ctx, FakeLLM(replies), wd.runs("dev"), words)
-    run_condition("K4", [task], ctx, FakeLLM([answer]), wd.runs("dev"), words)
+    mapped = reply_tool("antworte", {"funktionen": ["S4", "OrderService.place [shop/service.py]", "kaputt"]})
+    run_condition("K4", [task], ctx, FakeLLM([mapped]), wd.runs("dev"), words)  # S4 reads through the map
     writing = wd.runs("dev") / "K1" / "t1.jsonl"  # a run that is being written: its last line is cut off
     writing.parent.mkdir(parents=True)
     writing.write_text('{"kind": "start", "instance_id": "t1"}\n{"kind": "call", "st')
-    code, out, _ = check(capsys, "pilot", "--work", str(wd.root))
+    code, out, _ = check(capsys, "pilot", "--work", str(wd.root), "--cache", str(tmp_path / "cache"))
     assert code == 0 and out.splitlines() == [
-        "| Bedingung | Läufe | Aufrufe | length | abgeschnitten | Cache leer | Fehler: | llm_error |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-        "| K0 | 1 | 3 | 1 | 1 | 1 | 1 | 1 |",
-        "| K1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |",
-        "| K4 | 1 | 1 | 0 | 0 | 0 | 0 | 0 |",
+        "| Bedingung | Läufe | Aufrufe | length | abgeschnitten | Cache leer | Fehler: | llm_error | ohne Werkzeug "
+        "| unlesbar |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| K0 | 1 | 3 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |",
+        "| K1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |",
+        "| K4 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |",
     ]
+
+
+def test_pilot_reads_a_station_id_only_through_the_map_the_run_saw(tmp_path, capsys):
+    # Ruling 59: unlesbar counts as the report scores; after a change of the map, S4 is no longer the station it was.
+    task, ctx = Task("t1", "o/shop", "c", ISSUE, ""), context()
+    wd = workdir(tmp_path / "work", {"dev": [task]})
+    write_json(wd.graph_file("t1"), ctx["t1"].graph.to_json())
+    run_condition("K4", [task], ctx, FakeLLM([reply_tool("antworte", {"funktionen": ["S4"]})]), wd.runs("dev"), words)
+    argv = ("pilot", "--work", str(wd.root), "--cache", str(tmp_path / "cache"))
+    assert check(capsys, *argv)[1].splitlines()[2].endswith("| 1 |")  # no map file: S4 cannot be read
+    write_json(wd.map_file("K4", "t1"), {**ctx["t1"].maps["K4"].to_json(), "tokens": 0})
+    assert check(capsys, *argv)[1].splitlines()[2].endswith("| 0 |")
+    other = build_map("K4", {"shop/repo.py::save_order": 1.0}, ctx["t1"].graph, words, budget=10_000)
+    write_json(wd.map_file("K4", "t1"), {**other.to_json(), "tokens": 0})
+    assert check(capsys, *argv)[1].splitlines()[2].endswith("| 1 |")
+
+
+def test_pilot_names_the_step_that_makes_a_missing_graph(tmp_path, capsys):
+    task, ctx = Task("t1", "o/shop", "c", ISSUE, ""), context()
+    wd = workdir(tmp_path / "work", {"dev": [task]})
+    run_condition("K0", [task], ctx, FakeLLM([reply_tool("antworte", {"funktionen": ["x"]})]), wd.runs("dev"), words)
+    code, _, err = check(capsys, "pilot", "--work", str(wd.root), "--cache", str(tmp_path / "cache"))
+    assert code == 1 and err.strip() == "Straßennetz fehlt für t1; zuerst `liniennetz graphs`."
 
 
 def test_pilot_without_dev_logs_names_the_pilot_run(tmp_path, capsys):

@@ -32,6 +32,7 @@ def test_text_tool_adapter_parses_a_json_tool_call():
 # server (controller rulings 7, 12 and 15), the reply fields, and the text protocol in both
 # directions.
 
+import http.client
 import socket
 import threading
 import urllib.error
@@ -329,3 +330,32 @@ def test_text_tool_adapter_without_a_call_or_without_tools():
     assert [m["role"] for m in first] == ["system", "user"] and "suche" in first[0]["content"]
     assert adapter.chat(MESSAGES, tools=TOOLS) == LLMReply(None, (ToolCall("t1", "suche", '{"text": "x"}'),), 3, 1)
     assert adapter.chat(MESSAGES) == only_call and inner.calls[2] == {"messages": MESSAGES, "tools": None}
+
+# harness-6: Qwen's own call shape {"name": …, "arguments": …} reads as a call too; "name" alone does not.
+
+@pytest.mark.parametrize("text, call", [
+    ('{"name": "suche", "arguments": {"text": "x"}}', ToolCall("t1", "suche", '{"text": "x"}')),
+    ('<tool_call>\n{"name": "station", "arguments": {"id": "S2"}}\n</tool_call>',
+     ToolCall("t1", "station", '{"id": "S2"}')),
+    ('{"name": "Bob"} dann {"name": "suche", "arguments": {}}', ToolCall("t1", "suche", "{}")),
+])
+def test_text_tool_adapter_reads_the_name_and_arguments_shape_of_qwen(text, call):
+    reply = TextToolAdapter(FakeLLM([LLMReply(text, (), 3, 1)])).chat(MESSAGES, tools=TOOLS)
+    assert reply.tool_calls == (call,)
+
+def test_text_tool_adapter_needs_arguments_next_to_a_name():
+    plain = LLMReply('Mein Name: {"name": "suche"}', (), 3, 1)
+    assert TextToolAdapter(FakeLLM([plain])).chat(MESSAGES, tools=TOOLS) == plain
+
+# harness-10: every transport failure of the counter is an outage, so night.sh reloads instead of stopping.
+
+@pytest.mark.parametrize("answer", ["kein JSON", None])
+def test_token_counter_reports_a_broken_answer_as_server_down(serve, monkeypatch, answer):
+    stub = serve(lambda method, path, body: (200, answer or ""))
+    if answer is None:  # the connection breaks off inside the body
+        def incomplete(*args, **kwargs):
+            raise http.client.IncompleteRead(b"{", 10)
+        monkeypatch.setattr(llm_mod, "_post_json", incomplete)
+    with pytest.raises(ServerDown, match="^Server antwortete fehlerhaft beim Zählen der Tokens") as caught:
+        llama_token_counter(stub.url)("a b")
+    assert f"{stub.url}/tokenize" in str(caught.value)

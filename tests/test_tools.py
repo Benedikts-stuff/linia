@@ -50,6 +50,7 @@ def test_antworte_ends_the_run():
 # Beyond the plan's tests: the position rules (ties, depth, staying put), the controller rulings
 # (robust arguments, the search timeout, a missing ripgrep), and the formats and limits of each tool.
 
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -195,19 +196,65 @@ def test_oeffne_shows_undecodable_bytes_as_replacement_characters(tmp_path):
     (tmp_path / "latin1.py").write_bytes(b"x = '\xe4'\n")
     assert oeffne(box, datei="latin1.py") == ("1: x = '\ufffd'", False)
 
+def test_shown_lines_are_cut_at_500_characters(tmp_path):
+    # harness-4: one long line (generated data, JSON) must not blow the context budget or the token count.
+    long, edge = "x = '" + "a" * 600 + "'", "y = '" + "b" * 494 + "'"  # 607 and exactly 500 characters
+    box = plain_box(tmp_path, {"data.py": f"def f():\n    {long}\n{edge}\n"})
+    assert oeffne(box, datei="data.py", von=2) == (f"2:     {long[:496]}…[gekürzt]\n3: {edge}", False)
+    assert springe(box, "f")[0].split("\n")[3] == f"2:     {long[:496]}…[gekürzt]"
+
 @needs_rg
 def test_suche_gives_the_first_hits_in_path_order_cut_to_200_characters(tmp_path):
-    files = {f"f{i:02}.py": f"treffer {i:02}\n" for i in range(SEARCH_MAX_HITS + 5)}
+    files = {f"f{i:02}.py": f"treffer {i:02}\n" for i in range(SEARCH_MAX_HITS)}
     files["f01.py"] = "treffer 01\r\n"
     files["f03.py"] = "treffer " + "x" * 300 + "\n"
     box = plain_box(tmp_path, files)
     lines = suche(box, "treffer")[0].split("\n")
     last = SEARCH_MAX_HITS - 1
-    assert len(lines) == SEARCH_MAX_HITS
+    assert len(lines) == SEARCH_MAX_HITS  # exactly SEARCH_MAX_HITS hits: nothing was cut, no note
     assert (lines[0], lines[1], lines[-1]) == (
         "./f00.py:1:treffer 00", "./f01.py:1:treffer 01", f"./f{last:02}.py:1:treffer {last:02}")
     assert lines[3].startswith("./f03.py:1:treffer xxx") and len(lines[3]) == 200
     assert suche(box, "gibt es nicht") == ("Keine Treffer.", False)
+
+@needs_rg
+def test_suche_lists_hits_in_python_files_first_and_names_the_hits_it_cut(tmp_path):
+    # Ruling 61: upper-case top-level files and doc folders sort before the package in path order.
+    files = {"CHANGES.md": "treffer\n", "NEWS.md": "treffer\ntreffer\n", "docs/api.rst": "treffer\n",
+             "pkg/b.py": "treffer\n", "pkg/a.py": "treffer\n", "pkg/notes.txt": "treffer\n"}
+    box = plain_box(tmp_path, files)
+    assert suche(box, "treffer")[0].split("\n") == [
+        "./pkg/a.py:1:treffer", "./pkg/b.py:1:treffer",
+        "./CHANGES.md:1:treffer", "./NEWS.md:1:treffer", "./NEWS.md:2:treffer", "./docs/api.rst:1:treffer",
+        "./pkg/notes.txt:1:treffer"]
+    plain_box(tmp_path, {f"pkg/m{i:02}.py": "treffer\n" for i in range(SEARCH_MAX_HITS)})
+    lines = suche(box, "treffer")[0].split("\n")
+    assert lines[:3] == ["./pkg/a.py:1:treffer", "./pkg/b.py:1:treffer", "./pkg/m00.py:1:treffer"]
+    assert lines[SEARCH_MAX_HITS - 1] == f"./pkg/m{SEARCH_MAX_HITS - 3:02}.py:1:treffer"
+    assert lines[SEARCH_MAX_HITS:] == ["… und 7 weitere Treffer; genauer suchen."]  # 2 + 20 .py hits + 5 others
+
+@needs_rg
+def test_suche_sees_tracked_files_that_an_ignore_file_matches_but_no_hidden_ones(tmp_path):
+    # Ruling 60: graph, maps and springe see such files; .gitignore, .ignore and git's excludes must not hide them.
+    files = {".gitignore": "build/\nenv/\n", ".ignore": "vendor/\n", "pkg/build/flags.py": "NEEDLE = 1\n",
+             "pkg/env/vars.py": "NEEDLE = 2\n", "vendor/lib.py": "NEEDLE = 3\n", ".hidden/secret.py": "NEEDLE = 4\n"}
+    box = plain_box(tmp_path, files)
+    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
+    (tmp_path / ".git" / "info").mkdir(exist_ok=True)
+    (tmp_path / ".git" / "info" / "exclude").write_text("pkg/\n")
+    subprocess.run(["git", "add", "-f", "pkg", "vendor"], cwd=tmp_path, check=True)
+    assert suche(box, "NEEDLE") == ("./pkg/build/flags.py:1:NEEDLE = 1\n./pkg/env/vars.py:1:NEEDLE = 2\n"
+                                    "./vendor/lib.py:1:NEEDLE = 3", False)
+
+def test_suche_reports_ripgrep_killed_by_a_signal_as_an_error(tmp_path, monkeypatch):
+    # An exit code other than 0 (hits) or 1 (none) is a failure, also a negative one without output.
+    box = plain_box(tmp_path / "repo", {"m.py": "x = 1\n"})
+    fake_rg = tmp_path / "bin" / "rg"
+    fake_rg.parent.mkdir()
+    fake_rg.write_text("#!/bin/sh\nkill -9 $$\n")
+    fake_rg.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_rg.parent))
+    assert suche(box, "x") == ("Fehler: ripgrep endete mit Code -9", False)
 
 @needs_rg
 def test_suche_ignores_the_ripgrep_config_of_the_user(tmp_path, monkeypatch):
@@ -295,6 +342,17 @@ def failing_jedi_project(finds, error):
             raise error
     return Project
 
+def test_springe_sorts_the_finds_of_jedi_before_it_cuts_them(monkeypatch):
+    # harness-11: Jedi walks the file system unsorted, and the order must not differ across hosts.
+    def find(path, line):
+        return SimpleNamespace(module_path=FIX / "shop" / path, line=line, type="function", name="f")
+    finds = [find("service.py", 4), find("pricing.py", 12), find("api.py", 9), find("pricing.py", 2),
+             find("api.py", 9), find("repo.py", 1), JEDI_OUT_OF_REPO, find("billing.py", 3), find("api.py", 2)]
+    monkeypatch.setattr(tools.jedi, "Project", lambda path: SimpleNamespace(search=lambda symbol: iter(finds)))
+    assert springe(make_box(False), "f") == ("\n".join([
+        "Fundstellen von f:", "shop/api.py:2 function f", "shop/api.py:9 function f", "shop/billing.py:3 function f",
+        "shop/pricing.py:2 function f", "shop/pricing.py:12 function f"]), False)
+
 def test_jedi_searches_and_the_cache_clearing_of_a_new_toolbox_take_turns(monkeypatch):
     # With run --workers > 1, a task that starts must not empty parso's cache while the Jedi search of another
     # thread parses: parso iterates over that cache. One lock serves both.
@@ -339,17 +397,21 @@ def test_springe_keeps_the_finds_of_jedi_before_an_error_and_names_the_error_las
         "Fundstellen von OrderService:", "shop/service.py:4 class OrderService",
         "Fehler: Jedi-Suche fehlgeschlagen: 'OrderService'", NOWHERE]), False)
 
-@pytest.mark.parametrize("given", ["S1", "s1", "1", 1, "◉S1", " S1 "])
+@pytest.mark.parametrize("given", ["S1", "s1", "1", 1, "◉S1", " S1 ",
+                                   # Ruling 59: the labels the tools print, a station id followed by text
+                                   "S1 compute_total", "◉S1 compute_total [shop/pricing.py]",
+                                   "S1 shop/pricing.py::compute_total"])
 def test_station_accepts_id_variants(given):
     box = make_box()
     out, final = box.call("station", json.dumps({"id": given}))
     assert out.startswith("S1 shop/pricing.py::compute_total\nshop/pricing.py:6-8\n") and not final
     assert box.map_calls == 1
 
-def test_unknown_station_names_the_given_id_and_is_no_map_call():
+@pytest.mark.parametrize("given", ["◉S9", "S9 compute_total", "S1compute_total", "compute_total S1"])
+def test_unknown_station_names_the_given_id_and_is_no_map_call(given):
     box = make_box()
-    out, final = box.call("station", json.dumps({"id": "◉S9"}))
-    assert out.splitlines()[0] == "Fehler: unbekannte Station ◉S9" and not final
+    out, final = box.call("station", json.dumps({"id": given}))
+    assert out.splitlines()[0] == f"Fehler: unbekannte Station {given}" and not final
     assert box.map_calls == 0
 
 def test_station_shows_its_neighbours_on_each_line_and_its_callers_and_callees():

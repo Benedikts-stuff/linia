@@ -23,14 +23,19 @@ from liniennetz.harness.position import PositionTracker
 from liniennetz.maps.model import Station, StationMap
 
 _HIT_MAX_CHARS = 200
+_LINE_MAX_CHARS = 500  # per shown code line: one line of generated data must not fill the context (harness-4)
+_CUT = "…[gekürzt]"
 _SEARCH_TIMEOUT = 30.0  # seconds per ripgrep run
-_RG_OPTIONS = ("--no-config", "--sort", "path",  # reproducible: no user config, hits in path order
+# Reproducible: no user config and no ignore files (Ruling 60; hidden files stay out without --hidden), hits in path
+# order. Two runs, hits in .py files first (Ruling 61): top-level changelogs and doc folders sort before the code.
+_RG_OPTIONS = ("--no-config", "--no-ignore", "--sort", "path",
                "--no-heading", "--line-number", "--fixed-strings", "--color", "never")
+_SEARCH_GLOBS = ("*.py", "!*.py")
 _DIFF_PREFIXES = ("a/", "b/")  # as in the paths of a git diff
 _JUMP_MAX_HITS = 5
 _MAX_NEIGHBOURS = 10  # callers and callees each in a station's result
 _NONE = "–"
-_STATION_ID = re.compile(r"◉?\s*[Ss]?(\d+)")
+_STATION_ID = re.compile(r"◉?\s*[Ss]?(\d+)(?:\s.*)?", re.DOTALL)  # an id, maybe followed by text as in a label
 # Jedi's and parso's caches are process-wide, and parso iterates over its parser cache on every parse: with run
 # --workers > 1 (threads), a Jedi search and the clearing at a task's start take turns.
 _JEDI_LOCK = threading.Lock()
@@ -51,8 +56,8 @@ _SCHEMAS = {
          "bis": {"type": "integer", "description": f"letzte Zeile, Standard von + {OPEN_MAX_LINES - 1}"}},
         ["datei"]),
     "suche": _schema(
-        "suche", f"Sucht einen Text wörtlich (keine Regex) in allen Dateien des Repos; höchstens "
-                 f"{SEARCH_MAX_HITS} Treffer im Format datei:zeile:text.",
+        "suche", f"Sucht einen Text wörtlich (keine Regex) in allen Dateien des Repos, Treffer in .py-Dateien "
+                 f"zuerst; höchstens {SEARCH_MAX_HITS} Treffer im Format datei:zeile:text.",
         {"text": {"type": "string", "description": "gesuchter Text"}},
         ["text"]),
     "springe": _schema(
@@ -137,23 +142,37 @@ class Toolbox:
         return _numbered(lines, von, min(bis, len(lines)))
 
     def _suche(self, args: dict[str, Any]) -> str:
-        """The first SEARCH_MAX_HITS lines of ripgrep, each cut to _HIT_MAX_CHARS characters."""
+        """The first SEARCH_MAX_HITS lines of ripgrep, hits in .py files first, each cut to _HIT_MAX_CHARS characters;
+        if there are more, a last line says how many."""
         text = str(_required(args, "text"))
         if (rg := shutil.which("rg")) is None:
             raise ToolError("ripgrep (rg) ist nicht installiert")
-        command = [rg, *_RG_OPTIONS, "--", text, "."]
+        hits: list[str] = []
+        total, failure = 0, None
+        for glob in _SEARCH_GLOBS:
+            result = self._ripgrep(rg, text, glob)
+            total += result.stdout.count(b"\n")  # ripgrep ends every hit with a line break
+            lines = result.stdout.split(b"\n", SEARCH_MAX_HITS)[:SEARCH_MAX_HITS]
+            hits += [line.decode("utf-8", "replace").rstrip("\r")[:_HIT_MAX_CHARS] for line in lines if line]
+            if result.returncode not in (0, 1) and failure is None:  # 1 is "no match"; e.g. -9 if it was killed
+                message = result.stderr.decode("utf-8", "replace").strip().split("\n")[0]
+                failure = message or f"ripgrep endete mit Code {result.returncode}"
+        if not hits:
+            if failure is not None:
+                raise ToolError(failure)
+            return "Keine Treffer."
+        if total > SEARCH_MAX_HITS:
+            hits = [*hits[:SEARCH_MAX_HITS], f"… und {total - SEARCH_MAX_HITS} weitere Treffer; genauer suchen."]
+        return "\n".join(hits)
+
+    def _ripgrep(self, rg: str, text: str, glob: str) -> subprocess.CompletedProcess[bytes]:
+        """ripgrep's search for text in the repo files that glob selects; ToolError after _SEARCH_TIMEOUT."""
+        command = [rg, *_RG_OPTIONS, "--glob", glob, "--", text, "."]
         try:
-            result = subprocess.run(command, cwd=self._root, stdin=subprocess.DEVNULL, capture_output=True,
-                                    timeout=_SEARCH_TIMEOUT)
+            return subprocess.run(command, cwd=self._root, stdin=subprocess.DEVNULL, capture_output=True,
+                                  timeout=_SEARCH_TIMEOUT)
         except subprocess.TimeoutExpired:
             raise ToolError(f"Suche nach {_SEARCH_TIMEOUT:g} s abgebrochen") from None
-        lines = result.stdout.split(b"\n", SEARCH_MAX_HITS)[:SEARCH_MAX_HITS]
-        if hits := [line.decode("utf-8", "replace").rstrip("\r")[:_HIT_MAX_CHARS] for line in lines if line]:
-            return "\n".join(hits)
-        if result.returncode > 1:  # 1 is "no match"; above that ripgrep failed, e.g. on a line break
-            message = result.stderr.decode("utf-8", "replace").strip().split("\n")[0]
-            raise ToolError(message or f"ripgrep endete mit Code {result.returncode}")
-        return "Keine Treffer."
 
     def _springe(self, args: dict[str, Any]) -> str:
         """Up to _JUMP_MAX_HITS functions named symbol and the code of the first; else Jedi's finds."""
@@ -179,31 +198,34 @@ class Toolbox:
     def _definitions(self, symbol: str) -> str:
         """Definitions in the repo that Jedi's project search finds for symbol, e.g. classes and modules.
 
-        An error inside Jedi never reads as "nothing found": without finds in the repo it is the error of the
-        call, after finds it follows them as the last line "Fehler: …".
+        Jedi walks the file system unsorted, so all finds are sorted by path and line before the first _JUMP_MAX_HITS
+        are shown. An error inside Jedi never reads as "nothing found": without finds in the repo it is the error of
+        the call, after finds it follows them as the last line "Fehler: …".
         """
-        locations: list[str] = []
+        found: set[tuple[str, int, str]] = set()
+        failure = None
         try:
             with _JEDI_LOCK:
                 for name in jedi.Project(self._root).search(symbol):
-                    if (location := self._location(name)) is not None and location not in locations:
-                        locations.append(location)
-                        if len(locations) == _JUMP_MAX_HITS:
-                            break
+                    if (location := self._location(name)) is not None:
+                        found.add(location)
         except Exception as error:  # e.g. one file Jedi cannot handle: the finds until then still reach the model
             failure = f"Jedi-Suche fehlgeschlagen: {str(error) or type(error).__name__}"
-            if not locations:
-                raise ToolError(failure) from None
-            return "\n".join([f"Fundstellen von {symbol}:", *locations, f"Fehler: {failure}"])
-        if not locations:
+        if not found:
+            if failure is not None:
+                raise ToolError(failure)
             return f"Keine Definition gefunden: {symbol}"
-        return "\n".join([f"Fundstellen von {symbol}:", *locations])
+        shown = sorted(found)[:_JUMP_MAX_HITS]
+        lines = [f"Fundstellen von {symbol}:", *(f"{path}:{line} {what}" for path, line, what in shown)]
+        if failure is not None:
+            lines.append(f"Fehler: {failure}")
+        return "\n".join(lines)
 
-    def _location(self, name: jedi.api.classes.Name) -> str | None:
-        """Text path:line type name of a Jedi name in the repo; None outside it, e.g. in the standard library."""
+    def _location(self, name: jedi.api.classes.Name) -> tuple[str, int, str] | None:
+        """Path, line and "type name" of a Jedi name in the repo; None outside it, e.g. in the standard library."""
         if name.module_path is None or not (path := Path(name.module_path).resolve()).is_relative_to(self._root):
             return None
-        return f"{path.relative_to(self._root).as_posix()}:{name.line or 1} {name.type} {name.name}"
+        return path.relative_to(self._root).as_posix(), name.line or 1, f"{name.type} {name.name}"
 
     def _station(self, args: dict[str, Any]) -> str:
         """Code, neighbours on the lines, callers and callees of a station; visits it and counts a map call."""
@@ -218,7 +240,8 @@ class Toolbox:
         return text
 
     def _station_of(self, given: str) -> Station:
-        """Station of an id such as S1, s1, 1 or ◉S1; raises ToolError for an unknown one."""
+        """Station of an id such as S1, s1, 1 or ◉S1, also followed by text as in the labels the tools print ("S1
+        Klasse.methode [pfad]", "S1 pfad::Klasse.methode"); raises ToolError for an unknown one."""
         match = _STATION_ID.fullmatch(given.strip())
         try:
             return self._map.station(f"S{int(match.group(1))}" if match else given)
@@ -334,4 +357,9 @@ def _dotted_name(node: FunctionNode) -> str:
 
 
 def _numbered(lines: list[str], first: int, last: int) -> str:
-    return "\n".join(f"{nr}: {lines[nr - 1]}" for nr in range(first, last + 1))
+    """Lines first to last with their numbers, each cut to _LINE_MAX_CHARS characters plus _CUT."""
+    return "\n".join(f"{nr}: {_cut(lines[nr - 1])}" for nr in range(first, last + 1))
+
+
+def _cut(line: str) -> str:
+    return line if len(line) <= _LINE_MAX_CHARS else line[:_LINE_MAX_CHARS] + _CUT

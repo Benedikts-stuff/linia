@@ -10,6 +10,7 @@ from tests.helpers import FIX, FIXDIR, SCORES, reply_tool, words
 
 ISSUE = (FIXDIR / "issues" / "discount.md").read_text()
 FIXES = {"shop/pricing.py::apply_discount"}
+FIXES_LIST = sorted(FIXES)
 
 def context():
     g = build_graph(FIX)
@@ -252,6 +253,40 @@ def test_run_condition_logs_the_code_version_and_the_map_hash(tmp_path, monkeypa
     assert (start["git_commit"], start["git_dirty"]) == ("c0ffee", True)
     assert start["map_sha256"] == hashlib.sha256(text.encode()).hexdigest()
 
+SETTINGS = {"tool_protocol": "native", "reasoning_effort": "off", "token_counter": "http://x/tokenize",
+            "server_model_path": "/m/qwen4.gguf"}
+
+def test_run_condition_logs_the_settings_of_the_run(tmp_path):
+    # Ruling 71: the start event names how the run ran, also on dev where no freeze records it.
+    task = Task("t1", "o/shop", "c", ISSUE, "")
+    run_condition("K4", [task], context(), FakeLLM([reply_tool("antworte", {"funktionen": ["S4"]})]), tmp_path, words,
+                  settings=SETTINGS)
+    start = json.loads((tmp_path / "K4" / "t1.jsonl").read_text().splitlines()[0])
+    assert {key: start[key] for key in SETTINGS} == SETTINGS
+
+@pytest.mark.parametrize("change", [{"tool_protocol": "text"}, {"reasoning_effort": "high"},
+                                    {"token_counter": "http://x/v1/messages/count_tokens"},
+                                    {"server_model_path": None}, "map"])
+def test_run_condition_runs_a_log_of_another_map_or_setting_again_on_dev(tmp_path, change):
+    # Ruling 71: like a log of another prompt; on the frozen splits (redo_changed False) a finished run stays.
+    task = Task("t1", "o/shop", "c", ISSUE, "")
+    answer = reply_tool("antworte", {"funktionen": ["apply_discount"]})
+    run_condition("K4", [task], context(), FakeLLM([answer]), tmp_path, words, settings=SETTINGS)
+    assert run_condition("K4", [task], context(), FakeLLM([]), tmp_path, words, settings=SETTINGS)[0]["acc5"]
+    ctx, settings = context(), SETTINGS
+    if change == "map":
+        g = ctx["t1"].graph
+        ctx["t1"].maps["K4"] = build_map("K4", {**SCORES, "shop/repo.py::save_order": 1.0}, g, words, budget=10_000)
+    else:
+        settings = {**SETTINGS, **change}
+    kept = run_condition("K4", [task], ctx, FakeLLM([]), tmp_path, words, settings=settings, redo_changed=False)
+    assert kept[0]["acc5"]
+    llm = FakeLLM([answer])
+    assert run_condition("K4", [task], ctx, llm, tmp_path, words, settings=settings)[0]["acc5"] and len(llm.calls) == 1
+    start = json.loads((tmp_path / "K4" / "t1.jsonl").read_text().splitlines()[0])
+    assert start["map_sha256"] == pipeline.map_sha256(ctx["t1"].maps["K4"], ctx["t1"].graph)
+    assert {key: start[key] for key in settings} == settings
+
 def git_repo(path, files):
     """A git repo at path with files ({relative path: text}) committed; returns the commit."""
     path.mkdir()
@@ -312,6 +347,18 @@ def test_evaluate_run_scores_only_ok_runs():
         "map_calls": 1}
     failed = evaluate_run(replace(result, status="budget"), ctx.labels, ctx.root, ctx.graph)
     assert [failed[key] for key in ("acc1", "acc5", "acc10", "facc5")] == [False] * 4
+
+def test_evaluate_run_reads_a_bare_station_id_only_with_a_map():
+    ctx = context()["t1"]
+    result = RunResult("t1", "K4", ("S4",), "ok", 1, 10, 1, 1, 1.0)  # S4 apply_discount
+    assert evaluate_run(result, ctx.labels, ctx.root, ctx.graph, ctx.maps["K4"])["answer"] == FIXES_LIST
+    assert evaluate_run(result, ctx.labels, ctx.root, ctx.graph)["answer"] == []
+
+def test_run_condition_reads_a_bare_station_id_through_the_map_of_its_condition(tmp_path):
+    task = Task("t1", "o/shop", "c", ISSUE, "")
+    for condition, answer in (("K4", FIXES_LIST), ("K0", [])):
+        llm = FakeLLM([reply_tool("antworte", {"funktionen": ["S4"]})])
+        assert run_condition(condition, [task], context(), llm, tmp_path, words)[0]["answer"] == answer
 
 def test_round_robin_takes_the_repos_in_turns():
     ids = [("b-2", "o/b"), ("a-1", "o/a"), ("b-1", "o/b"), ("c-1", "o/c"), ("a-3", "o/a"), ("a-2", "o/a")]
@@ -670,6 +717,69 @@ def test_run_on_dev_runs_logs_of_another_prompt_again_and_force_runs_all(tmp_pat
     assert main([*run, "--force"]) == 0 and stub.chats == 3  # e.g. after a harness change, which the hash misses
     assert "--force: 1 Protokolle gelöscht" in capsys.readouterr().out
 
+def test_a_bare_station_id_hits_through_the_map_the_run_saw(tmp_path, server, capsys):
+    # Ruling 59: run and report resolve S<n> through the map of the run's condition; K0 has none. The report uses a
+    # map only while its text is the one the run saw (map_sha256 of the start event).
+    wd, cache = runnable(tmp_path, "dev-1")
+    g = wd.graph("dev-1")
+    write_json(wd.map_file("K4", "dev-1"), {**build_map("K4", SCORES, g, words, budget=10_000).to_json(), "tokens": 0})
+    stub = server(answer=["S4"])  # S4 apply_discount, the fix
+    common = ["--work", str(wd.root), "--cache", str(cache), "--server", stub.url]
+    assert main([*common, "run", "--split", "dev", "--condition", "K0"]) == 0
+    assert main([*common, "run", "--split", "dev", "--condition", "K4"]) == 0
+    assert "K0: 1 Läufe (ok 1)" in capsys.readouterr().out
+    assert main([*common, "report", "--split", "dev"]) == 0
+    rows = capsys.readouterr().out
+    assert "| K0 | 1 | 0.0 | 0.0 |" in rows and "| K4 | 1 | 100.0 | 100.0 |" in rows
+    other = build_map("K4", {**SCORES, "shop/repo.py::save_order": 1.0}, g, words, budget=10_000)
+    write_json(wd.map_file("K4", "dev-1"), {**other.to_json(), "tokens": 0})  # S4 is another station now
+    assert main([*common, "report", "--split", "dev"]) == 0
+    out = capsys.readouterr().out
+    assert "| K4 | 1 | 0.0 | 0.0 |" in out
+    # dev is not frozen: missing runs show in the basis but never make a verdict provisional (Ruling 67)
+    assert "- Grundlage: auf 0 von 1 Aufgaben; ohne fertigen Lauf: K1 1, K3 1, K4 0" in out and "vorläufig" not in out
+
+def test_run_on_dev_records_its_settings_and_runs_a_log_of_another_map_or_setting_again(tmp_path, server, capsys):
+    wd, cache = runnable(tmp_path, "dev-1")
+    g = wd.graph("dev-1")
+    write_json(wd.map_file("K4", "dev-1"), {**build_map("K4", SCORES, g, words, budget=10_000).to_json(), "tokens": 0})
+    stub = server()
+    run = ["--work", str(wd.root), "--cache", str(cache), "--server", stub.url, "run", "--split", "dev",
+           "--condition", "K4"]
+    assert main(run) == 0 and main(run) == 0 and stub.chats == 1  # the second start keeps the finished log
+    log = wd.runs("dev") / "K4" / "dev-1.jsonl"
+    assert {key: pipeline.logged_start(log)[key] for key in SETTINGS} == {
+        "tool_protocol": "native", "reasoning_effort": "off", "token_counter": f"{stub.url}/tokenize",
+        "server_model_path": "/m/qwen4.gguf"}
+    assert main([*run, "--reasoning-effort", "high"]) == 0 and stub.chats == 2
+    assert pipeline.logged_start(log)["reasoning_effort"] == "high"
+    other = build_map("K4", {**SCORES, "shop/repo.py::save_order": 1.0}, g, words, budget=10_000)
+    write_json(wd.map_file("K4", "dev-1"), {**other.to_json(), "tokens": 0})  # e.g. after maps --force
+    assert main([*run, "--reasoning-effort", "high"]) == 0 and stub.chats == 3
+    assert pipeline.logged_start(log)["map_sha256"] == pipeline.map_sha256(other, g)
+    stub.props = {}  # a server without /props data: the model path is unknown
+    assert main([*run, "--reasoning-effort", "high"]) == 0 and stub.chats == 4
+    assert pipeline.logged_start(log)["server_model_path"] is None
+    capsys.readouterr()
+
+def test_each_condition_runs_with_its_own_map(tmp_path, server, capsys):
+    # quality-1: the map is the only thing that differs between the conditions.
+    wd, cache = runnable(tmp_path, "dev-1")
+    g = wd.graph("dev-1")
+    stations = {"K1": "shop/api.py::create_order", "K3": "shop/billing.py::build_lines",
+                "K4": "shop/pricing.py::compute_total", "K4s": "shop/repo.py::save_order"}
+    texts = {"K0": None}
+    for kind, station in stations.items():
+        m = build_map(kind, {station: 1.0}, g, words, budget=10_000)
+        write_json(wd.map_file(kind, "dev-1"), {**m.to_json(), "tokens": 0})
+        texts[kind] = hashlib.sha256(m.to_text(g).encode()).hexdigest()
+    stub = server()
+    assert main(["--work", str(wd.root), "--cache", str(cache), "--server", stub.url, "run", "--split", "dev",
+                 "--condition", "all"]) == 0
+    assert len(set(texts.values())) == 5
+    assert {c: pipeline.logged_start(wd.runs("dev") / c / "dev-1.jsonl")["map_sha256"] for c in texts} == texts
+    capsys.readouterr()
+
 def freezable(tmp_path, monkeypatch, server):
     """A git repo as working directory with a work dir (ignored), files to hash and a stand-in server.
 
@@ -909,7 +1019,8 @@ def test_report_on_a_work_dir_with_finished_logs(tmp_path, capsys):
     for task in tasks:
         iid = task.instance_id
         write_json(wd.graph_file(iid), g.to_json())
-        write_json(wd.labels_file(iid), label_task(iid, task.repo, ISSUE, FIXES, g).to_json())
+        labels = label_task(iid, task.repo, ISSUE, FIXES, g)
+        write_json(wd.labels_file(iid), replace(labels, hard=iid != "t4").to_json())  # t4 is no hard task
         named = ({"source": "aider", "map_tokens": 3000} if iid == "t1"  # built before Ruling 23
                  else {"source": "pagerank", "aider_version": None, "ranking": "pagerank_scores"} if iid == "t4"
                  else {"source": "aider", "aider_version": "0.86.2", "ranking": "RepoMap.get_ranked_tags"})
@@ -928,8 +1039,9 @@ def test_report_on_a_work_dir_with_finished_logs(tmp_path, capsys):
     md = (wd.root / "report.md").read_text()
     assert capsys.readouterr().out == md
     assert "| K1 | 4 | 25.0 | 25.0 | 25.0 | 25.0 | 110 | 2.0 | 1.0 | 0.0 |" in md and "| K0 |" not in md
-    assert "- K4 − K1: +50.0 Punkte" in md and "- Urteil: **" in md
+    assert "- K4 − K1: +50.00 Punkte (K4 3, K1 1 von 4 Aufgaben)" in md and "- Urteil: **" in md
     assert "- g0_basis: 4 gemeinsame Aufgaben von K1, K3 und K4" in md
+    assert "- Grundlage: auf 4 von 4 Aufgaben; ohne fertigen Lauf: K1 0, K3 0, K4 0" in md and "vorläufig" not in md
     assert "- git_commit: abc" in md and "- k1_source: aider 3, pagerank 1" in md and "- splits: test" in md
     assert main(["--work", str(wd.root), "--cache", str(cache), "report", "--split", "test", "--with-reserve"]) == 0
     md = (wd.root / "report.md").read_text()
@@ -938,7 +1050,16 @@ def test_report_on_a_work_dir_with_finished_logs(tmp_path, capsys):
     stamp(wd, "test", "reserve_a")
     assert main(["--work", str(wd.root), "--cache", str(cache), "report", "--split", "test"]) == 0
     md = (wd.root / "report.md").read_text()
-    assert "- g0_basis: 4 gemeinsame Aufgaben von K1, K3 und K4, nur schwere Fälle" in md
+    # quality-3: primary hard decides on the hard tasks alone; on all four, K4 − K1 would be +50.00.
+    assert "- g0_basis: 3 gemeinsame Aufgaben von K1, K3 und K4, nur schwere Fälle" in md
+    assert "- K4 − K1: +66.67 Punkte (K4 3, K1 1 von 3 Aufgaben)" in md
+    assert "- Grundlage: auf 3 von 3 Aufgaben (nur schwere Fälle); ohne fertigen Lauf: K1 0, K3 0, K4 0" in md
+    # Ruling 67: on a frozen split a missing run leaves the verdict provisional and shows in the G0 block.
+    (wd.runs("test") / "K3" / "t3.jsonl").unlink()
+    assert main(["--work", str(wd.root), "--cache", str(cache), "report", "--split", "test"]) == 0
+    md = (wd.root / "report.md").read_text()
+    assert "- Grundlage: auf 2 von 3 Aufgaben (nur schwere Fälle); ohne fertigen Lauf: K1 0, K3 1, K4 0" in md
+    assert "(vorläufig: nicht jede Aufgabe hat fertige Läufe von K1, K3 und K4)" in md
 
 def gym_tasks(commit):
     kinds = [("d1", "discount"), ("d2", "discount"), ("s1", "inside_body"), ("s2", "inside_body"),

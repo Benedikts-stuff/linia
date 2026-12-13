@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -139,8 +140,9 @@ class TextToolAdapter:
     The inner client never gets tools. Tool results go to it as user messages "Ergebnis von <name>:", and
     the calls of earlier assistant messages as JSON {"tool": ..., "arguments": {...}} in their text. With
     tools, the first system message (a new one if there is none) lists them and asks for exactly one such
-    object; the first JSON object with a key "tool" in the answer becomes the call "t1" and leaves the
-    content, as a native call would. All other fields of the inner reply pass through unchanged.
+    object; the first JSON object with a key "tool" in the answer, or in Qwen's own shape {"name": ...,
+    "arguments": {...}}, becomes the call "t1" and leaves the content, as a native call would. All other
+    fields of the inner reply pass through unchanged.
     """
 
     def __init__(self, inner: LLMClient) -> None:
@@ -207,7 +209,8 @@ def _tool_list(tools: list[dict]) -> str:
 
 
 def _find_tool_call(text: str) -> tuple[ToolCall, str] | None:
-    """The call of the first JSON object with a key "tool" in text, and text without that object."""
+    """The call of the first JSON object in text with a key "tool", or with the keys "name" and "arguments" as Qwen
+    writes calls, and text without that object."""
     decoder = json.JSONDecoder()
     start = text.find("{")
     while start >= 0:
@@ -216,8 +219,9 @@ def _find_tool_call(text: str) -> tuple[ToolCall, str] | None:
         except json.JSONDecodeError:
             pass
         else:
-            if isinstance(value, dict) and "tool" in value:
-                call = ToolCall("t1", str(value["tool"]), json.dumps(value.get("arguments", {})))
+            if isinstance(value, dict) and ("tool" in value or {"name", "arguments"} <= value.keys()):
+                name = value["tool"] if "tool" in value else value["name"]
+                call = ToolCall("t1", str(name), json.dumps(value.get("arguments", {})))
                 return call, (text[:start] + text[end:]).strip()
         start = text.find("{", start + 1)
     return None
@@ -269,13 +273,15 @@ def llama_token_counter(server_url: str) -> ServerTokenCounter:
     of its life: POST /v1/messages/count_tokens counts a whole request, so a text costs the tokens of a
     request with it minus those of the same request with "" (asked once). "" counts 0 without a request,
     and counts are cached per text. As in OpenAIClient, an unreachable server (refused, timed out) and HTTP
-    502, 503 and 504 raise ServerDown; other HTTP errors pass on as urllib.error.HTTPError.
+    502, 503 and 504 raise ServerDown, and so does a broken answer; other HTTP errors pass on as
+    urllib.error.HTTPError.
     """
     return ServerTokenCounter(server_url)
 
 
 def _count_post(url: str, payload: dict) -> dict:
-    """_post_json, but an unreachable server and HTTP 502, 503 and 504 raise ServerDown (Ruling 27).
+    """_post_json, but an unreachable server, HTTP 502, 503 and 504 (Ruling 27) and a broken answer, such as a
+    cut-off or non-JSON body, raise ServerDown.
 
     Other HTTP errors pass on, so that a 404 of /tokenize can switch the counter to Strata.
     """
@@ -290,6 +296,9 @@ def _count_post(url: str, payload: dict) -> dict:
     except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
         cause = error.reason if isinstance(error, urllib.error.URLError) else error
         raise ServerDown(f"Server nicht erreichbar beim Zählen der Tokens über {url}: {cause}") from error
+    except (http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as error:  # e.g. a cut-off body
+        raise ServerDown(f"Server antwortete fehlerhaft beim Zählen der Tokens über {url}: "
+                         f"{str(error) or type(error).__name__}") from error
 
 
 def engine_marker(server_url: str) -> str | None:

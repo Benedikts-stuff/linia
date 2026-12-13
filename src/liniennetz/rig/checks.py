@@ -7,7 +7,7 @@ They were Python heredocs in the runbook, bound to internal names and to the log
 - k1-sources (section 5): sources and aider versions of the K1 maps per split, the PageRank share among the test
   tasks against its limit (Ruling 32), other aider versions (Ruling 43) and why PageRank stood in;
 - k3-selections (section 5): the stations of each K3 selection against k (Ruling 28);
-- pilot (section 6): counts per condition from the run logs of dev.
+- pilot (section 6): counts per condition from the run logs of dev, unreadable answer entries included.
 
 Each check reads the work directory, the repo cache or the server as the CLI leaves them, with the CLI's defaults.
 Exit codes: 0 done (the output says what to look at), 1 an input is missing (the message names the step that makes
@@ -17,6 +17,7 @@ it), 2 server unreachable.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import shlex
@@ -24,6 +25,7 @@ import sys
 import time
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
+from itertools import groupby
 from pathlib import Path
 from typing import Any
 
@@ -31,17 +33,20 @@ from liniennetz.cli import Refused, use_jedi_cache
 from liniennetz.config import AIDER_VERSION
 from liniennetz.data.repos import CommitNotFound, checkout, github_url, tree_path
 from liniennetz.data.tasks import Task
+from liniennetz.eval.answer import canonicalize
 from liniennetz.graph.build import build_graph
+from liniennetz.graph.model import CodeGraph
 from liniennetz.harness.llm import ServerDown, llama_token_counter
 from liniennetz.maps.model import choose_k
-from liniennetz.pipeline import Workdir, read_json, read_jsonl
+from liniennetz.pipeline import Workdir, read_json, read_jsonl, run_map
 
 _SPLITS = ("dev", "test", "reserve_a", "reserve_b")
 _MAPPED_SPLITS = ("dev", "test", "reserve_a")  # those with maps and runs: their checkouts stay
 _LONG_FILES = 3  # per repo
 _MAX_PAGERANK_SHARE = 0.05  # Ruling 32: more PageRank among the test tasks is looked into before the freeze
 _REASONS = 3  # why PageRank stood in, for so many K1 maps
-_PILOT_COLUMNS = ("Läufe", "Aufrufe", "length", "abgeschnitten", "Cache leer", "Fehler:", "llm_error")
+_PILOT_COLUMNS = ("Läufe", "Aufrufe", "length", "abgeschnitten", "Cache leer", "Fehler:", "llm_error", "ohne Werkzeug",
+                  "unlesbar")
 _OPTIONS: dict[str, dict[str, Any]] = {  # the CLI's defaults
     "work": {"type": Path, "default": Path("data/phase0"), "help": "Arbeitsverzeichnis (Standard: data/phase0)"},
     "cache": {"type": Path, "default": Path("cache"), "help": "Repo-Cache (Standard: cache)"},
@@ -163,40 +168,65 @@ def cmd_k3_selections(args: argparse.Namespace) -> int:
 
 def cmd_pilot(args: argparse.Namespace) -> int:
     """The counts of the dev pilot per condition (pilot_counts) as a table."""
-    folder = Workdir(args.work).runs("dev")
-    if not (counts := pilot_counts(folder)):
-        raise Refused(f"Keine Protokolle unter {folder}; zuerst den Pilotlauf: "
+    wd = Workdir(args.work)
+    if not (counts := pilot_counts(wd, args.cache)):
+        raise Refused(f"Keine Protokolle unter {wd.runs('dev')}; zuerst den Pilotlauf: "
                       f"`rig/night.sh --split dev --condition all`.")
     rows = [[condition, *(str(counts[condition][column]) for column in _PILOT_COLUMNS)] for condition in sorted(counts)]
     print(_table(["Bedingung", *_PILOT_COLUMNS], rows))
     return 0
 
 
-def pilot_counts(folder: Path) -> dict[str, Counter[str]]:
-    """Per condition (a subfolder of folder) the runbook's counts over its run logs (runbook section 6):
+def pilot_counts(wd: Workdir, cache: Path) -> dict[str, Counter[str]]:
+    """Per condition (a subfolder of the dev runs) the runbook's counts over its run logs (runbook section 6):
 
     Läufe (result events), Aufrufe (call events), length (calls cut off at max_tokens), abgeschnitten (of these, those
     whose cut-off tool call Strata dropped: cut_off in strata_unread_tool_markup), Cache leer (steps after the first
-    with cached_tokens 0), Fehler: (tool results with a line that starts so) and llm_error (failed calls). A line cut
-    off by a run that is being written counts as no event.
+    with cached_tokens 0), Fehler: (tool results with a line that starts so), llm_error (failed calls), ohne Werkzeug
+    (calls whose reply has no tool call, which only get the hint) and unlesbar (entries of the final answers that name
+    no function as the report reads them: with the task's Straßennetz, its checkout below cache and the map the run
+    saw). A line cut off by a run that is being written counts as no event.
     """
+    roots = {task.instance_id: tree_path(github_url(task.repo), task.base_commit, cache)
+             for task in _tasks(wd, ("dev",))}
+    logs = sorted(wd.runs("dev").glob("*/*.jsonl"), key=lambda log: (log.stem, log.parent.name))
     counts: dict[str, Counter[str]] = defaultdict(Counter)
-    for log in sorted(folder.glob("*/*.jsonl")):
-        tally = counts[log.parent.name]
-        for event in read_jsonl(log):
-            if event["kind"] == "call":
-                meta = event["meta"] or {}
-                tally["Aufrufe"] += 1
-                tally["length"] += event["finish_reason"] == "length"
-                tally["abgeschnitten"] += "cut_off" in json.dumps(meta.get("strata_unread_tool_markup"))
-                tally["Cache leer"] += event["step"] > 1 and meta.get("cached_tokens") == 0
-            elif event["kind"] == "tool":
-                tally["Fehler:"] += any(line.startswith("Fehler:") for line in event["result"].splitlines())
-            elif event["kind"] == "llm_error":
-                tally["llm_error"] += 1
-            elif event["kind"] == "result":
-                tally["Läufe"] += 1
+    for iid, task_logs in groupby(logs, key=lambda log: log.stem):
+        graph = functools.cache(functools.partial(_graph, wd, iid))  # read once per task, and only for an answer
+        root = str(roots[iid].resolve()) if iid in roots else ""
+        for log in task_logs:
+            tally = counts[log.parent.name]
+            if answer := _count_events(tally, log):
+                station_map = run_map(wd, log.parent.name, iid, graph(), log)
+                tally["unlesbar"] += sum(canonicalize(raw, root, graph(), station_map) is None for raw in answer)
     return dict(counts)
+
+
+def _count_events(tally: Counter[str], log: Path) -> list[str]:
+    """Adds the events of log to tally, all counts but unlesbar; returns the entries of the final answer."""
+    answer: list[str] = []
+    for event in read_jsonl(log):
+        if event["kind"] == "call":
+            meta = event["meta"] or {}
+            tally["Aufrufe"] += 1
+            tally["length"] += event["finish_reason"] == "length"
+            tally["abgeschnitten"] += "cut_off" in json.dumps(meta.get("strata_unread_tool_markup"))
+            tally["Cache leer"] += event["step"] > 1 and meta.get("cached_tokens") == 0
+            tally["ohne Werkzeug"] += not event["tool_calls"]
+        elif event["kind"] == "tool":
+            tally["Fehler:"] += any(line.startswith("Fehler:") for line in event["result"].splitlines())
+        elif event["kind"] == "llm_error":
+            tally["llm_error"] += 1
+        elif event["kind"] == "result":
+            tally["Läufe"] += 1
+            answer = event["answer"]
+    return answer
+
+
+def _graph(wd: Workdir, iid: str) -> CodeGraph:
+    if not wd.graph_file(iid).exists():
+        raise Refused(f"Straßennetz fehlt für {iid}; zuerst `liniennetz graphs`.")
+    return wd.graph(iid)
 
 
 # --- parser and helpers -------------------------------------------------------------------------------------------
@@ -224,7 +254,7 @@ def _parser() -> argparse.ArgumentParser:
           "Zeit (Abschnitt 5, vor K3)", ("work", "cache", "server"))
     check("k1-sources", cmd_k1_sources, "Quellen und Aider-Versionen der K1-Karten je Split (Abschnitt 5)", ("work",))
     check("k3-selections", cmd_k3_selections, "Stationen jeder K3-Auswahl gegen k (Abschnitt 5)", ("work",))
-    check("pilot", cmd_pilot, "Zählungen je Bedingung aus den Dev-Protokollen (Abschnitt 6)", ("work",))
+    check("pilot", cmd_pilot, "Zählungen je Bedingung aus den Dev-Protokollen (Abschnitt 6)", ("work", "cache"))
     return parser
 
 

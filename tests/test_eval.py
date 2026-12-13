@@ -161,15 +161,19 @@ def test_g0_weiter_includes_the_threshold():
 def test_g0_result_holds_the_differences_and_is_frozen():
     res = g0_decision([i < 200 for i in range(N)], K1, K3, HARD)
     assert (res.diff_all, res.diff_hard, res.diff_vs_llm) == (10.0, 10.0, 5.0)
+    assert (res.tasks, res.hits, res.hard_tasks, res.hard_hits) == (
+        400, {"K4": 200, "K1": 160, "K3": 180}, 200, {"K4": 100, "K1": 80})
     assert 0 < res.ci_all[0] <= res.diff_all <= res.ci_all[1] and 0 < res.ci_hard[0] <= 10.0 <= res.ci_hard[1]
     with pytest.raises(FrozenInstanceError):
         res.verdict = "stopp"
 
 @pytest.mark.parametrize("hits, k3, start, llm_ahead", [
-    (200, K3, "K4 − K1 = +10.0 Punkte ≥ 7.5, 90-%-Intervall [", False),
-    (184, K3, "K4 − K1 = +6.0 Punkte ≥ 4.5 (unter 7.5), 90-%-Intervall [", False),
+    (200, K3, "K4 − K1 = +10.00 Punkte (K4 200, K1 160 von 400 Aufgaben) ≥ 7.5, 90-%-Intervall [", False),
+    (184, K3, "K4 − K1 = +6.00 Punkte (K4 184, K1 160 von 400 Aufgaben) ≥ 4.5 (unter 7.5), 90-%-Intervall [",
+     False),
     (172, K3, "kein Kriterium für weiter, weiter-angepasst oder stopp erfüllt", True),
-    (164, K3, "K4 − K1 = +1.0 Punkte < 2 und auf schweren Fällen +1.0 Punkte < 10", True),
+    (164, K3, "K4 − K1 = +1.00 Punkte (K4 164, K1 160 von 400 Aufgaben) < 2 und auf schweren Fällen +1.00 Punkte "
+              "(K4 82, K1 80 von 200 Aufgaben) < 10", True),
     (200, [i < 220 for i in range(N)], "kein Kriterium für weiter, weiter-angepasst oder stopp erfüllt", True),
 ])
 def test_g0_reason_names_the_criterion(hits, k3, start, llm_ahead):
@@ -180,8 +184,9 @@ def test_g0_reason_of_the_hard_path():
     k1 = [100 <= i < 260 for i in range(N)]
     k4 = [(i < 16) or (104 <= i < 260) for i in range(N)]
     res = g0_decision(k4, k1, [200 <= i < 360 for i in range(N)], [i < 100 for i in range(N)])
-    assert res.reason.startswith("K4 − K1 auf schweren Fällen = +16.0 Punkte ≥ 15, 90-%-Intervall [")
-    assert res.reason.endswith("über 0, K4 vor K3 um 3.0 Punkte")
+    assert res.reason.startswith("K4 − K1 auf schweren Fällen = +16.00 Punkte (K4 16, K1 0 von 100 Aufgaben) ≥ 15, "
+                                 "90-%-Intervall [")
+    assert res.reason.endswith("über 0, K4 vor K3 um 3.00 Punkte (K4 172, K3 160 von 400 Aufgaben)")
 
 def test_g0_tie_with_the_llm_map_is_not_ahead():
     # Ruling 29: a tie blocks weiter like an LLM map ahead, and the reason asks for the Mischform check.
@@ -243,13 +248,14 @@ def test_report_g0_block_names_mcnemar_p_values():
     records = {"K4": [run("t1", True), run("t2", True), run("t3", True), run("t4", False)],
                "K1": [run(f"t{i}", False) for i in range(1, 5)],
                "K3": [run("t1", True), run("t2", True), run("t3", True)]}
-    g0 = G0Result("weiter", 10.0, (7.5, 12.5), 8.0, (2.0, 14.0), 5.0, "Grund")
+    g0 = G0Result("weiter", 10.0, (7.5, 12.5), 8.0, (2.0, 14.0), 5.0, "Grund", 40, {"K4": 20, "K1": 16, "K3": 18}, 25,
+                  {"K4": 12, "K1": 10})
     md = build_report(records, dict.fromkeys(["t1", "t2", "t3", "t4"], True), g0)
     assert section(md, "G0") == (
         "- Urteil: **weiter**\n- Begründung: Grund\n"
-        "- K4 − K1: +10.0 Punkte, 90-%-Intervall [7.5, 12.5]\n"
-        "- K4 − K1 auf schweren Fällen: +8.0 Punkte, 90-%-Intervall [2.0, 14.0]\n"
-        "- K4 − K3: +5.0 Punkte\n"
+        "- K4 − K1: +10.00 Punkte (K4 20, K1 16 von 40 Aufgaben), 90-%-Intervall [7.50, 12.50]\n"
+        "- K4 − K1 auf schweren Fällen: +8.00 Punkte (K4 12, K1 10 von 25 Aufgaben), 90-%-Intervall [2.00, 14.00]\n"
+        "- K4 − K3: +5.00 Punkte (K4 20, K3 18 von 40 Aufgaben)\n"
         "- McNemar exakt, K4 gegen K1 (Acc@5, 4 gepaarte Aufgaben): p = 0.25\n"
         "- McNemar exakt, K4 gegen K3 (Acc@5, 3 gepaarte Aufgaben): p = 1")
 
@@ -272,3 +278,92 @@ def test_report_refuses_records_without_hard_flag_or_repo():
         build_report(records, {"t1": True}, None)
     with pytest.raises(ValueError, match="Repo fehlt bei 1 von 2 Aufgaben, etwa bei t2"):
         build_report(records, {"t1": True, "t2": False}, None, repo_of={"t1": "o/a"})
+
+# Ruling 59: the map's own label forms are readable answers; a bare station id needs the map of the run.
+
+from liniennetz.maps.model import build_map
+from tests.helpers import SCORES, words
+
+def fixture_map(g):
+    """The K4 map of the fixture: ◉S1 compute_total, S2 create_order, S3 OrderService.place, S4 apply_discount."""
+    return build_map("K4", SCORES, g, words, budget=10_000)
+
+@pytest.mark.parametrize("raw, expected", [
+    ("OrderService.place [shop/service.py]", "shop/service.py::OrderService.place"),
+    ("S3 OrderService.place [shop/service.py]", "shop/service.py::OrderService.place"),
+    ("◉S1 compute_total [shop/pricing.py]", "shop/pricing.py::compute_total"),
+    ("`◉S1 compute_total [shop/pricing.py]`", "shop/pricing.py::compute_total"),
+    ("apply_discount [/work/repo/shop/pricing.py]", "shop/pricing.py::apply_discount"),
+    ("S3 shop/service.py::OrderService.place", "shop/service.py::OrderService.place"),
+    ("shop/service.py::OrderService.place()", "shop/service.py::OrderService.place"),
+    ("compute_total() [shop/pricing.py]", "shop/pricing.py::compute_total"),
+    ("apply_discount()", "shop/pricing.py::apply_discount"),
+    ("1. shop/pricing.py::apply_discount", "shop/pricing.py::apply_discount"),
+    ("- shop/pricing.py::apply_discount", "shop/pricing.py::apply_discount"),
+    ("* `shop/pricing.py::apply_discount`", "shop/pricing.py::apply_discount"),
+    ("2. S4 apply_discount [shop/pricing.py]", "shop/pricing.py::apply_discount"),
+    ("/shop/pricing.py::apply_discount", "shop/pricing.py::apply_discount"),
+])
+def test_canonicalize_reads_the_labels_of_the_map(raw, expected):
+    assert canonicalize(raw, ROOT, build_graph(FIX)) == expected
+
+@pytest.mark.parametrize("raw", ["S3", "◉S1", "S3 nonsense", "apply_discount [shop/api.py]", "[shop/pricing.py]",
+                                 "/elsewhere/shop/pricing.py::apply_discount", "1.", "S3()"])
+def test_canonicalize_without_a_map_leaves_station_ids_and_wrong_labels_unreadable(raw):
+    assert canonicalize(raw, ROOT, build_graph(FIX)) is None
+
+def test_canonicalize_resolves_a_bare_station_id_through_the_map_of_the_run():
+    g = build_graph(FIX)
+    m = fixture_map(g)
+    assert canonicalize("S3", ROOT, g, m) == "shop/service.py::OrderService.place"
+    assert canonicalize("◉S1", ROOT, g, m) == canonicalize(" `S1` ", ROOT, g, m) == "shop/pricing.py::compute_total"
+    assert canonicalize("1. S4", ROOT, g, m) == "shop/pricing.py::apply_discount"
+    assert canonicalize("S9", ROOT, g, m) is None
+    raws = ["S1", "shop/pricing.py::compute_total", "S4", "S9"]
+    assert canonical_list(raws, ROOT, g, station_map=m) == ["shop/pricing.py::compute_total",
+                                                             "shop/pricing.py::apply_discount"]
+    assert canonical_list(raws, ROOT, g) == ["shop/pricing.py::compute_total"]
+
+# Ruling 67: differences next to a threshold with two decimals and their hits, the basis of G0, paired lines for the
+# conditions on subsamples.
+
+from liniennetz.eval.report import G0Basis
+
+def test_g0_reason_does_not_round_across_a_threshold():
+    n, hard = 560, [i % 2 == 0 for i in range(560)]
+    low = g0_decision([i < 120 for i in range(n)], [i < 109 for i in range(n)], [i < 100 for i in range(n)], hard)
+    assert low.verdict == "stopp"
+    assert low.reason == ("K4 − K1 = +1.96 Punkte (K4 120, K1 109 von 560 Aufgaben) < 2 und auf schweren Fällen "
+                          "+1.79 Punkte (K4 60, K1 55 von 280 Aufgaben) < 10")
+    n = 710
+    high = g0_decision([i < 253 for i in range(n)], [i < 200 for i in range(n)], [i < 200 for i in range(n)],
+                       [i % 2 == 0 for i in range(n)])
+    assert high.verdict == "weiter-angepasst"
+    assert high.reason.startswith("K4 − K1 = +7.46 Punkte (K4 253, K1 200 von 710 Aufgaben) ≥ 4.5 (unter 7.5), "
+                                  "90-%-Intervall [")
+
+def test_report_g0_block_names_its_basis_and_marks_a_provisional_verdict():
+    records = {"K4": [run("t1", True)], "K1": [run("t1", False)], "K3": [run("t1", True)]}
+    g0 = g0_decision([True], [False], [True], [True])
+    hard = {"t1": True, "t2": True}
+    full = section(build_report(records, hard, g0, basis=G0Basis(1, 1, {"K1": 0, "K3": 0, "K4": 0}, False)), "G0")
+    assert full.splitlines()[:3] == ["- Urteil: **grauzone**", f"- Begründung: {g0.reason}",
+                                     "- Grundlage: auf 1 von 1 Aufgaben; ohne fertigen Lauf: K1 0, K3 0, K4 0"]
+    part = G0Basis(1, 2, {"K1": 1, "K3": 1, "K4": 1}, True, hard_only=True)
+    lines = section(build_report(records, hard, g0, basis=part), "G0").splitlines()
+    assert lines[0] == "- Urteil: **grauzone** (vorläufig: nicht jede Aufgabe hat fertige Läufe von K1, K3 und K4)"
+    assert lines[2] == ("- Grundlage: auf 1 von 2 Aufgaben (nur schwere Fälle); ohne fertigen Lauf: K1 1, K3 1, "
+                        "K4 1")
+    none = section(build_report(records, hard, None, basis=G0Basis(0, 2, {"K1": 2, "K3": 2, "K4": 1}, True)), "G0")
+    assert none.splitlines()[:2] == ["- Urteil: keines berechnet",
+                                     "- Grundlage: auf 0 von 2 Aufgaben; ohne fertigen Lauf: K1 2, K3 2, K4 1"]
+
+def test_report_pairs_k4s_with_k4_and_k0_with_k1_on_their_common_tasks():
+    records = {"K4": [run("t1", True), run("t2", True), run("t3", False)], "K4s": [run("t2", False), run("t3", False)],
+               "K1": [run("t1", False), run("t2", True), run("t3", True)], "K0": [run("t1", True), run("t3", True)]}
+    block = section(build_report(records, dict.fromkeys(["t1", "t2", "t3"], True), None), "G0")
+    assert block.splitlines()[-2:] == [
+        "- K4s − K4: -50.00 Punkte (K4s 0, K4 1 von 2 Aufgaben), McNemar exakt p = 1",
+        "- K0 − K1: +50.00 Punkte (K0 2, K1 1 von 2 Aufgaben), McNemar exakt p = 1"]
+    assert "K4s − K4" not in section(build_report({"K4": [run("t1", True)], "K4s": [run("t2", True)]},
+                                                  {"t1": True, "t2": True}, None), "G0")

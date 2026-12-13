@@ -16,7 +16,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -70,12 +70,14 @@ class TaskContext:
 # --- runs ---------------------------------------------------------------------------------------------------------
 
 
-def evaluate_run(result: RunResult, labels: TaskLabels, root: Path, graph: CodeGraph) -> dict:
+def evaluate_run(result: RunResult, labels: TaskLabels, root: Path, graph: CodeGraph,
+                 station_map: StationMap | None = None) -> dict:
     """Record of a run for the report: canonical answer, Acc@1/5/10 and Datei-Acc@5 against labels.fixes, costs.
 
-    A status other than ok gives False for every Acc.
+    station_map is the map the run saw (None in K0): a bare station id in the answer names its station's function
+    (Ruling 59). A status other than ok gives False for every Acc.
     """
-    answer = canonical_list(list(result.answer), str(root.resolve()), graph)
+    answer = canonical_list(list(result.answer), str(root.resolve()), graph, station_map=station_map)
     fixes = set(labels.fixes)
     ok = result.status == "ok"
     return {"instance_id": result.instance_id, "condition": result.condition, "status": result.status,
@@ -87,23 +89,31 @@ def evaluate_run(result: RunResult, labels: TaskLabels, root: Path, graph: CodeG
 
 def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext], llm: LLMClient, outdir: Path,
                   count: TokenCounter, limit: int | None = None, workers: int = 1,
-                  marker: Callable[[], str | None] | None = None) -> list[dict]:
+                  marker: Callable[[], str | None] | None = None, settings: Mapping[str, Any] | None = None,
+                  redo_changed: bool = True) -> list[dict]:
     """Evaluated records of condition on the first limit tasks (all without limit), in the order of tasks.
 
-    Logs go to outdir/<condition>/<instance_id>.jsonl. A log of these tasks is kept only if it is finished and its
-    run used the current prompt (prompt_sha256 of its start event equals prompt_hash()); any other is deleted first,
-    so after an abort or a prompt change the task starts afresh, while a kept log gives its result without a new run.
-    ServerDown deletes the log of its task and passes on; with workers > 1 (threads) the tasks not yet started are
-    cancelled. With marker, marker() is read before and after each run: two values that are not None and differ mean
-    that the engine restarted during the task, which counts as ServerDown. The start event of a run also names the
-    liniennetz code it ran with (code_version) and the SHA-256 of its map text (Ruling 35).
+    Logs go to outdir/<condition>/<instance_id>.jsonl. The start event of a run names the liniennetz code it ran with
+    (code_version), the SHA-256 of its map text (Ruling 35) and the entries of settings, such as the tool protocol,
+    the reasoning effort, the token counter and the server's model path (Ruling 71). A log of these tasks is kept only
+    if it is finished and its run used the current prompt (prompt_sha256 of its start event equals prompt_hash()) and,
+    with redo_changed (dev), also the current map text and settings; any other is deleted first, so after an abort, a
+    prompt change or a change of map or settings the task starts afresh, while a kept log gives its result without a
+    new run. Without redo_changed (test and the reserves, where a finished run is never repeated and the freeze keeps
+    maps and settings) only the prompt counts. ServerDown deletes the log of its task and passes on; with workers > 1
+    (threads) the tasks not yet started are cancelled. With marker, marker() is read before and after each run: two
+    values that are not None and differ mean that the engine restarted during the task, which counts as ServerDown.
     """
     folder = outdir / condition
     chosen = tasks if limit is None else tasks[:limit]
-    prompt, meta = prompt_hash(), code_version()
+    prompt, meta = prompt_hash(), {**code_version(), **(settings or {})}
     for task in chosen:
         log = folder / f"{task.instance_id}.jsonl"
-        if log.exists() and not (RunLogger.finished(log) and logged_prompt(log) == prompt):
+        wanted: dict[str, Any] = {"prompt_sha256": prompt}
+        if redo_changed:
+            context = ctx[task.instance_id]
+            wanted |= {"map_sha256": map_sha256(_map_of(condition, context), context.graph), **(settings or {})}
+        if log.exists() and not (RunLogger.finished(log) and _started_with(log, wanted)):
             log.unlink()
 
     def one(task: Task) -> dict:
@@ -120,12 +130,22 @@ def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext]
         pool.shutdown(wait=True, cancel_futures=True)
 
 
+def _started_with(log: Path, wanted: Mapping[str, Any]) -> bool:
+    """Whether the start event of log has each entry of wanted."""
+    start = logged_start(log)
+    return all(start.get(key) == value for key, value in wanted.items())
+
+
+def _map_of(condition: str, context: TaskContext) -> StationMap | None:
+    return None if condition == _MAPLESS else context.maps[condition]
+
+
 def _run_one(condition: str, task: Task, context: TaskContext, llm: LLMClient, log: Path, count: TokenCounter,
              marker: Callable[[], str | None] | None, meta: dict[str, Any]) -> dict:
+    m = _map_of(condition, context)
     if RunLogger.finished(log):
         result = logged_result(log)
     else:
-        m = None if condition == _MAPLESS else context.maps[condition]
         box = Toolbox(context.root, context.graph, m, None if m is None else PositionTracker(context.graph, m))
         map_text = None if m is None else m.to_text(context.graph)
         before = marker() if marker else None
@@ -137,7 +157,7 @@ def _run_one(condition: str, task: Task, context: TaskContext, llm: LLMClient, l
         except ServerDown:
             log.unlink(missing_ok=True)
             raise
-    return evaluate_run(result, context.labels, context.root, context.graph)
+    return evaluate_run(result, context.labels, context.root, context.graph, m)
 
 
 def code_version(root: Path = _CODE_ROOT) -> dict[str, Any]:
@@ -177,15 +197,34 @@ def logged_result(log: Path) -> RunResult:
     raise ValueError(f"{log} enthält kein Ergebnis.")
 
 
-def logged_prompt(log: Path) -> str | None:
-    """prompt_sha256 of the start event that opens log (run_task writes it first); None without one."""
+def logged_start(log: Path) -> dict[str, Any]:
+    """The start event that opens log (run_task writes it first); {} without one."""
     with log.open(encoding="utf-8", errors="replace") as f:
         first = f.readline()
     try:
         event = json.loads(first)
     except json.JSONDecodeError:
+        return {}
+    return event if isinstance(event, dict) and event.get("kind") == "start" else {}
+
+
+def logged_prompt(log: Path) -> str | None:
+    """prompt_sha256 of the start event that opens log; None without one."""
+    return logged_start(log).get("prompt_sha256")
+
+
+def map_sha256(m: StationMap | None, graph: CodeGraph) -> str | None:
+    """SHA-256 of the text of m on graph, as the start event of a run with m names it; None without a map."""
+    return None if m is None else hashlib.sha256(m.to_text(graph).encode("utf-8")).hexdigest()
+
+
+def run_map(wd: Workdir, condition: str, iid: str, graph: CodeGraph, log: Path) -> StationMap | None:
+    """The map of condition that the run of log on task iid saw: the map file while its text on graph has the
+    map_sha256 of the log's start event (Ruling 59); None for K0, without a map file and after the map changed."""
+    if condition == _MAPLESS or not (path := wd.map_file(condition, iid)).exists():
         return None
-    return event.get("prompt_sha256") if isinstance(event, dict) and event.get("kind") == "start" else None
+    m = StationMap.from_json(read_json(path))
+    return m if map_sha256(m, graph) == logged_start(log).get("map_sha256") else None
 
 
 def stale_logs(logs: Iterable[Path], prompt: str) -> list[Path]:
