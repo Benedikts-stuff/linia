@@ -105,7 +105,8 @@ def _fetch(repo_url: str, mirror: Path, commit: str) -> None:
 
     A fetch that exits non-zero fails even if the commit object arrived (Ruling 39): cut off mid-transfer, git keeps
     the commit without its trees. Such a commit is never pinned, and its loose object goes again, so that the next
-    call fetches anew instead of taking it for the commit. Without the commit, git ls-remote probes the remote:
+    call fetches anew instead of taking it for the commit; a packed one cannot go, and the error names the repair
+    (Ruling 50). Without the commit, git ls-remote probes the remote:
     CommitNotFound if it answers, RuntimeError if it is out of reach too (network, rights), since then nothing is
     known about the commit.
     """
@@ -117,9 +118,11 @@ def _fetch(repo_url: str, mirror: Path, commit: str) -> None:
         return
     if arrived:
         (mirror / "objects" / commit[:2] / commit[2:]).unlink(missing_ok=True)
+        state = ("der Commit kam vielleicht unvollständig an und liegt unvollständig gepackt im Spiegel: den Spiegel "
+                 f"löschen (`rm -rf {mirror}`), ein neuer Start klont ihn neu" if _has_commit(mirror, commit)
+                 else "der unvollständige Commit ist verworfen, ein neuer Start holt ihn neu")
         raise RuntimeError(f"git fetch origin {commit} in {mirror} fehlgeschlagen (Exit-Code {fetch.returncode}); "
-                           f"der Commit kam vielleicht unvollständig an und ist verworfen, ein neuer Start holt ihn "
-                           f"neu: {_stderr(fetch)}")
+                           f"{state}: {_stderr(fetch)}")
     probe = _run_git("--git-dir", mirror, "ls-remote", "origin", "HEAD")
     if probe.returncode != 0:
         raise RuntimeError(f"Remote {repo_url} nicht erreichbar, Commit {commit} fehlt im Spiegel: "
@@ -155,7 +158,10 @@ def _locked(cache_dir: Path, name: str) -> Iterator[None]:
 def _run_git(*args: str | Path) -> subprocess.CompletedProcess[bytes]:
     # GIT_TERMINAL_PROMPT=0: fail instead of waiting for a password (e.g. a repo that is gone).
     # LC_ALL=C: git's messages in the errors raised here are in English, whatever the user's locale.
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
+    # GIT_HTTP_LOW_SPEED_*: give up a transfer that stays below 1000 bytes/s for 60 s, instead of holding the lock of
+    # the mirror forever while select or graphs run unattended.
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_HTTP_LOW_SPEED_LIMIT": "1000",
+           "GIT_HTTP_LOW_SPEED_TIME": "60"}
     return subprocess.run(["git", *map(str, args)], capture_output=True, env=env)
 
 

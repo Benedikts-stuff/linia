@@ -135,7 +135,8 @@ def test_a_task_during_which_the_engine_restarted_runs_again(strata, tmp_path, c
 
     done = during_a_task(monkeypatch, restart)
     code, _, err = run(capsys, wd, cache, strata, "run", "--split", "dev", "--condition", "K0")
-    assert code == 2 and err.splitlines() == [cli.SERVER_DOWN, "Engine während der Aufgabe neu gestartet"]
+    assert code == 2 and err.splitlines() == [  # Ruling 68: the line names the task and the condition
+        cli.SERVER_DOWN, "Aufgabe dev-1, Bedingung K0 (1. Ausfall): Engine während der Aufgabe neu gestartet"]
     assert chats(strata) == 4 and not log.exists()  # the task ran to its end, but its log is gone
     done()
     code, out, _ = run(capsys, wd, cache, strata, "run", "--split", "dev", "--condition", "K0")

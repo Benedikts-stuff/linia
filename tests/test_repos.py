@@ -1,6 +1,7 @@
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 import pytest
 
@@ -160,7 +161,8 @@ def test_a_fetch_that_fails_after_the_commit_arrived_is_not_pinned(tmp_path, mon
         for call in (read_a, checkout, commit_time):
             with pytest.raises(RuntimeError, match="early EOF") as info:
                 call(url, third, cache)
-            assert third in str(info.value)
+            assert third in str(info.value) and "der unvollständige Commit ist verworfen, ein neuer Start holt ihn " \
+                                                "neu" in str(info.value)
     assert git_in(mirror, "for-each-ref", "refs/liniennetz") == ""
     assert read_a(url, third, cache) == "x = 3\n"  # fetched anew and pinned
     assert git_in(mirror, "rev-parse", f"refs/liniennetz/{third}") == third
@@ -222,3 +224,51 @@ def test_show_file_is_none_for_file_that_is_not_utf8(tmp_path):
     git_in(src, "add", "latin.py")
     git_in(src, "commit", "-qm", "latin-1")
     assert show_file(url, git_in(src, "rev-parse", "HEAD"), "latin.py", tmp_path / "cache") is None
+
+
+def test_a_commit_that_stays_packed_after_a_failed_fetch_names_the_repair(tmp_path, monkeypatch):
+    # Ruling 50: the loose commit object goes, so the next start fetches anew; a packed one cannot go, and the message
+    # no longer claims it did but names the repair.
+    url, first = make_repo(tmp_path)
+    cache, src = tmp_path / "cache", tmp_path / "src"
+    mirror = cache / "mirrors" / f"{tmp_path.name}__src.git"
+    assert read_a(url, first, cache) == "x = 1\n"
+    (src / "a.py").write_text("x = 3\n")
+    git_in(src, "commit", "-qam", "three")
+    third = git_in(src, "rev-parse", "HEAD")
+    run = subprocess.run
+
+    def fetch_cut_off_with_a_packed_commit(cmd, **kwargs):
+        if "fetch" not in cmd:
+            return run(cmd, **kwargs)
+        body = run(["git", "-C", str(src), "cat-file", "commit", third], capture_output=True, check=True).stdout
+        run(["git", "--git-dir", str(mirror), "hash-object", "-w", "-t", "commit", "--stdin"], input=body,
+            capture_output=True, check=True)
+        run(["git", "--git-dir", str(mirror), "pack-objects", "-q", str(mirror / "objects" / "pack" / "pack")],
+            input=f"{third}\n".encode(), capture_output=True, check=True)
+        (mirror / "objects" / third[:2] / third[2:]).unlink()
+        return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: early EOF\n")
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", fetch_cut_off_with_a_packed_commit)
+        with pytest.raises(RuntimeError) as info:
+            read_a(url, third, cache)
+    assert "ist verworfen" not in str(info.value)
+    assert f"liegt unvollständig gepackt im Spiegel: den Spiegel löschen (`rm -rf {mirror}`), ein neuer Start klont " \
+           f"ihn neu" in str(info.value)
+
+
+def test_git_gives_up_on_a_transfer_that_stalls(monkeypatch, tmp_path):
+    # A stalled clone or fetch held the repo's lock forever in select and graphs, which fetch unattended for hours.
+    seen = []
+
+    def git(cmd, **kwargs):
+        seen.append(kwargs["env"])
+        if "clone" in cmd:
+            Path(cmd[-1]).mkdir(parents=True)  # the bare clone, which _clone_bare renames
+        return subprocess.CompletedProcess(cmd, 0, b"1\n", b"")
+
+    monkeypatch.setattr(subprocess, "run", git)
+    commit_time("https://example.invalid/o/r.git", "c" * 40, tmp_path / "cache")
+    assert seen and all(env["GIT_HTTP_LOW_SPEED_LIMIT"] == "1000" and env["GIT_HTTP_LOW_SPEED_TIME"] == "60"
+                        for env in seen)

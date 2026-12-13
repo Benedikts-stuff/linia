@@ -250,3 +250,25 @@ def test_code_nested_too_deeply_for_ast_is_skipped(tmp_path):
 def test_missing_repo_root_raises(tmp_path):
     with pytest.raises(FileNotFoundError):
         index_functions(tmp_path / "missing")
+
+def test_a_file_that_cannot_be_read_is_skipped_and_symlinked_files_are_left_out(tmp_path):
+    # Ruling 62: an OSError while reading one file skips that file instead of ending the build; a symlinked *.py file,
+    # a broken one included, is no file of the repo's own.
+    write(tmp_path, {"ok.py": "def f():\n    pass\n", "locked.py": "def g():\n    pass\n"})
+    (tmp_path / "locked.py").chmod(0)
+    (tmp_path / "alias.py").symlink_to(tmp_path / "ok.py")
+    (tmp_path / "broken.py").symlink_to(tmp_path / "nirgends.py")
+    try:
+        nodes, skipped = index_functions(tmp_path)
+    finally:
+        (tmp_path / "locked.py").chmod(0o644)
+    assert (list(nodes), skipped) == (["ok.py::f"], ["locked.py"])
+
+def test_the_json_of_a_graph_names_its_resolver_first():
+    # Ruling 65: every graph file records its resolver, first, so that it can be read without parsing the graph.
+    g = CodeGraph({}, {}, [], resolver="jedi", jedi_errors=3)
+    assert list(g.to_json())[:2] == ["resolver", "jedi_errors"]
+    again = CodeGraph.from_json(json.loads(json.dumps(g.to_json())))
+    assert (again.resolver, again.jedi_errors) == ("jedi", 3)
+    old = {key: value for key, value in g.to_json().items() if key not in ("resolver", "jedi_errors")}
+    assert (CodeGraph.from_json(old).resolver, CodeGraph.from_json(old).jedi_errors) == (None, 0)

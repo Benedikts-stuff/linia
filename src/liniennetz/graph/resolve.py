@@ -19,18 +19,25 @@ if TYPE_CHECKING:
 
 _FUNCTION_TYPES = frozenset({"function", "property"})
 _BUILTIN_NAMES = frozenset(dir(builtins))
+_CONTAINER_TYPES = (list, dict, set, frozenset, str, bytes, tuple)
+# Method names of the builtin containers and strings, such as append, get or split (Ruling 64).
+_CONTAINER_METHODS = frozenset(name for kind in _CONTAINER_TYPES for name in dir(kind)
+                               if callable(getattr(kind, name)))
+_OWN_RECEIVERS = frozenset({"self", "cls"})
 
 
 class NameResolver:
     """Links a call by the called name alone: fast, but it guesses between functions of that name."""
 
     def __init__(self, nodes: dict[str, FunctionNode], imports: dict[str, set[str]],
-                 bindings: dict[str, dict[str, set[str]]]) -> None:
+                 bindings: dict[str, dict[str, set[str]]], outside: dict[str, set[str]] | None = None) -> None:
         """imports maps a file to the repo files it imports, bindings a file to the names its from-imports bind,
-        as module_imports and import_bindings give them."""
+        outside a file to the names its imports bind only to modules outside the repo, as module_imports,
+        import_bindings and outside_names give them."""
         self._nodes = nodes
         self._imports = imports
         self._bindings = bindings
+        self._outside = outside or {}
         by_name: dict[str, list[FunctionNode]] = defaultdict(list)
         for node in nodes.values():
             by_name[node.qualname.rpartition(".")[2]].append(node)
@@ -45,7 +52,10 @@ class NameResolver:
         candidates in the same file, else in imported files, else all. A plain-name call of a builtin
         name such as range(...) takes the candidate in the same file, else the functions that a
         from-import of the caller's file binds to the name, else nothing: Python looks the name up in
-        the module before the builtins (Ruling 37). More than AMBIGUOUS_MAX_CANDIDATES link nothing.
+        the module before the builtins (Ruling 37). For attribute calls (Ruling 64): a receiver bound in the
+        caller's file only to an import from outside the repo, such as OmegaConf or np, links nothing; a method name
+        of the builtin containers and strings, such as append or get, on a receiver other than self or cls takes
+        only candidates in the same file. More than AMBIGUOUS_MAX_CANDIDATES link nothing.
         """
         candidates = [n for n in self._by_name.get(site.name, ())
                       if _may_call(caller, n) and (site.attribute or "." not in n.qualname)]
@@ -54,9 +64,13 @@ class NameResolver:
             own = self._nodes.get(node_id(caller.path, f"{own_class}.{site.name}"))
             if own is not None and _may_call(caller, own):
                 return {own.id}
+        if site.attribute and site.receiver in self._outside.get(caller.path, ()):
+            return set()
         same_file = [n for n in candidates if n.path == caller.path]
         if not site.attribute and site.name in _BUILTIN_NAMES:
             chosen = same_file or self._bound(caller, site.name)
+        elif site.attribute and site.name in _CONTAINER_METHODS and site.receiver not in _OWN_RECEIVERS:
+            chosen = same_file
         else:
             imported = self._imports.get(caller.path, set())
             chosen = same_file or [n for n in candidates if n.path in imported] or candidates
@@ -74,7 +88,8 @@ class JediResolver:
     """Links a call to the nodes that Jedi's goto finds: slower, but it follows types and imports.
 
     Only definitions of functions inside the repo count. A nested function belongs to its enclosing
-    node; parameters, variables and classes link nothing.
+    node; parameters, variables and classes link nothing. A call site at which Jedi raises stays unresolved and is
+    counted in errors (Ruling 62).
     """
 
     def __init__(self, repo_root: Path, nodes: dict[str, FunctionNode]) -> None:
@@ -84,17 +99,38 @@ class JediResolver:
         self._graph = CodeGraph(nodes, {})
         self._script_path: str | None = None
         self._script: jedi.Script | None = None
+        self.errors = 0
 
     def resolve(self, caller: FunctionNode, site: CallSite) -> set[str]:
         return self.nodes_of(self.goto(caller, site))
 
     def goto(self, caller: FunctionNode, site: CallSite) -> list[jedi.api.classes.Name]:
-        """All definitions that Jedi's goto finds for site, in or outside the repo, of any type."""
-        return self._script_for(caller.path).goto(site.line, site.col, follow_imports=True)
+        """All definitions that Jedi's goto finds for site, in or outside the repo, of any type.
+
+        If Jedi raises (on pandas, e.g. "lambda is not named" or a KeyError of its process-wide state), none: the
+        error is counted, and the file gets a fresh Script for its next call site.
+        """
+        try:
+            return self._script_for(caller.path).goto(site.line, site.col, follow_imports=True)
+        except Exception:
+            self.errors += 1
+            self._script = self._script_path = None
+            return []
 
     def nodes_of(self, definitions: list[jedi.api.classes.Name]) -> set[str]:
-        """Ids of the nodes that hold the function definitions among definitions."""
-        return {node.id for definition in definitions if (node := self._node_of(definition)) is not None}
+        """Ids of the nodes that hold the function definitions among definitions. Jedi infers a definition's type
+        lazily, so reading it can raise too: such a definition links nothing, and the call counts one error."""
+        found, failed = set(), False
+        for definition in definitions:
+            try:
+                node = self._node_of(definition)
+            except Exception:
+                failed = True
+                continue
+            if node is not None:
+                found.add(node.id)
+        self.errors += failed
+        return found
 
     def _script_for(self, path: str) -> jedi.Script:
         """One Script per file, kept as long as consecutive calls come from that file."""

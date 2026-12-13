@@ -38,12 +38,16 @@ class FunctionNode:
 class CodeGraph:
     """Function nodes and call edges (caller id -> callee ids) of one repo.
 
-    Lookups build their indexes on first use, so do not change nodes or edges afterwards.
+    resolver names the resolver that found the edges (name or jedi; None if unknown, as in a graph file written before
+    Ruling 65), jedi_errors the call sites at which Jedi raised and that stayed unresolved (Ruling 62). Lookups build
+    their indexes on first use, so do not change nodes or edges afterwards.
     """
 
     nodes: dict[str, FunctionNode]
     edges: dict[str, set[str]]
     skipped_files: list[str] = field(default_factory=list)
+    resolver: str | None = None
+    jedi_errors: int = 0
 
     def callees(self, id: str) -> set[str]:
         return set(self.edges.get(id, ()))
@@ -78,8 +82,11 @@ class CodeGraph:
         return sorted(i for i, n in self.nodes.items() if not n.is_test)
 
     def to_json(self) -> dict[str, Any]:
-        """Nodes and edge lists sorted, so the same graph always gives the same JSON."""
+        """Nodes and edge lists sorted, so the same graph always gives the same JSON. The resolver comes first, so
+        that graph_resolver reads it from the start of a graph file."""
         return {
+            "resolver": self.resolver,
+            "jedi_errors": self.jedi_errors,
             "nodes": [asdict(self.nodes[i]) for i in sorted(self.nodes)],
             "edges": {caller: sorted(callees) for caller, callees in sorted(self.edges.items())},
             "skipped_files": list(self.skipped_files),
@@ -89,7 +96,7 @@ class CodeGraph:
     def from_json(cls, data: dict[str, Any]) -> CodeGraph:
         nodes = {n["id"]: FunctionNode(**n) for n in data["nodes"]}
         edges = {caller: set(callees) for caller, callees in data["edges"].items()}
-        return cls(nodes, edges, list(data["skipped_files"]))
+        return cls(nodes, edges, list(data["skipped_files"]), data.get("resolver"), data.get("jedi_errors", 0))
 
     @cached_property
     def _callers(self) -> dict[str, set[str]]:

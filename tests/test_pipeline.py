@@ -132,7 +132,7 @@ class Server:
     """
 
     def __init__(self, health=(200, {"status": "ok"}), answer=("apply_discount",), probe=None):
-        self.health, self.answer, self.probe, self.chats = health, list(answer), probe, 0
+        self.health, self.answer, self.probe, self.chats, self.bodies = health, list(answer), probe, 0, []
         self.props = {"build_info": "b5000-abc123", "model_path": "/m/qwen4.gguf"}
         stub = self
 
@@ -157,6 +157,7 @@ class Server:
         if path != "/v1/chat/completions":
             return 404, {}
         self.chats += 1
+        self.bodies.append(body)
         tools = [tool["function"]["name"] for tool in body.get("tools", [])]
         prompt = body["messages"][-1]["content"]
         if tools == ["suche"]:
@@ -390,7 +391,8 @@ def test_round_robin_takes_the_repos_in_turns():
 @pytest.mark.parametrize("status, body, message", [
     (200, {"status": "ok"}, None),
     (200, {"family": "qwen4", "loaded": True}, None),
-    (200, {"family": "qwen4", "loaded": False}, "Engine nicht geladen: `curl -X POST {url}/load`"),
+    (200, {"family": "qwen4", "loaded": False},  # rig-6: Strata answers 415 to a /load without a JSON body
+     "Engine nicht geladen: `curl -s -X POST -H 'Content-Type: application/json' -d '{{}}' {url}/load`"),
     (503, {"error": "Loading model"}, "HTTP 503"),
 ])
 def test_check_health(server, status, body, message):
@@ -398,8 +400,9 @@ def test_check_health(server, status, body, message):
     if message is None:
         check_health(stub.url)
     else:
-        with pytest.raises(ServerDown, match=message.format(url=stub.url).replace("`", "")[:20]):
+        with pytest.raises(ServerDown) as caught:
             check_health(stub.url)
+        assert message.format(url=stub.url) in str(caught.value)
     with pytest.raises(ServerDown):
         check_health(closed_port_url())
 
@@ -594,7 +597,8 @@ def counter_down(stub):
 
 @pytest.mark.parametrize("outage, cause", [
     ("unreachable", "GET http://127.0.0.1:"),
-    ("not loaded", "Engine nicht geladen: `curl -X POST http://127.0.0.1:"),
+    ("not loaded", "Engine nicht geladen: `curl -s -X POST -H 'Content-Type: application/json' -d '{}' "
+                   "http://127.0.0.1:"),
     ("counter 503", "Server nicht bereit (HTTP 503) beim Zählen der Tokens"),  # Ruling 27
 ])
 def test_every_server_outage_exits_2_with_the_marker_line(tmp_path, server, capsys, outage, cause):
@@ -631,36 +635,47 @@ HALF_RESOLVED = (
 )
 
 def test_check_edges_prints_the_jedi_outcomes_and_a_verdict_per_repo(tmp_path, capsys):
+    # Ruling 64: every dev repo is checked, not two of them.
     wd, cache = Workdir(tmp_path / "work"), tmp_path / "cache"
-    tasks = [Task("dev-shop", "o/shop", "c" * 40, ISSUE, ""), Task("dev-half", "o/half", "c" * 40, ISSUE, "")]
+    tasks = [Task("dev-shop", "o/shop", "c" * 40, ISSUE, ""), Task("dev-half", "o/half", "c" * 40, ISSUE, ""),
+             Task("dev-more", "o/more", "c" * 40, ISSUE, "")]
     wd.root.mkdir()
     save_tasks_jsonl(tasks, wd.tasks_file("dev"))
-    shop, half = (cache / "trees" / f"{name}@{'c' * 12}" for name in ("o__shop", "o__half"))
-    shutil.copytree(FIX, shop, ignore=shutil.ignore_patterns("__pycache__"))
+    shop, half, more = (cache / "trees" / f"{name}@{'c' * 12}" for name in ("o__shop", "o__half", "o__more"))
+    for tree in (shop, more):
+        shutil.copytree(FIX, tree, ignore=shutil.ignore_patterns("__pycache__"))
     half.mkdir(parents=True)
     (half / "m.py").write_text(HALF_RESOLVED)
-    for task, tree in zip(tasks, (shop, half)):
+    for task, tree in zip(tasks, (shop, half, more)):
         (tree / ".liniennetz-ok").touch()  # checkout finds the tree without git
         write_json(wd.graph_file(task.instance_id), build_graph(tree).to_json())
     assert main(["--work", str(wd.root), "--cache", str(cache), "check-edges"]) == 0
+    shop_line = ("7 Kanten; Jedi bestätigt 1.00 (7 von 7), widerspricht 0.00 (0 von 7), unaufgelöst 0.00 (0 von 7); "
+                 "Präzision unter aufgelösten Stellen 1.00 (7 von 7)")
     assert capsys.readouterr().out.splitlines() == [
         "o/half (dev-half): 2 Kanten; Jedi bestätigt 0.50 (1 von 2), widerspricht 0.00 (0 von 2), unaufgelöst 0.50 "
         "(1 von 2); Präzision unter aufgelösten Stellen 1.00 (1 von 1)",
-        f"  {THIN}1 von mindestens 30 nötigen aufgelösten Stellen. {LARGER}{TIMING}",
-        "o/shop (dev-shop): 7 Kanten; Jedi bestätigt 1.00 (7 von 7), widerspricht 0.00 (0 von 7), unaufgelöst 0.00 "
-        "(0 von 7); Präzision unter aufgelösten Stellen 1.00 (7 von 7)",
+        f"  {THIN}1 von mindestens 30 nötigen aufgelösten Stellen. {LARGER}{timing('dev-half')}",
+        f"o/more (dev-more): {shop_line}",
         "  Namensgraph behalten: Jedi bestätigt 1.00 (7 von 7) ≥ 0.80.",
-        "Jedi-Präzision im Mittel: 0.75",
-        "Gesamturteil: Namensgraph nicht behalten (1 von 2 Repos; nicht in o/half). Weiter nach dem Urteil oben.",
+        f"o/shop (dev-shop): {shop_line}",
+        "  Namensgraph behalten: Jedi bestätigt 1.00 (7 von 7) ≥ 0.80.",
+        "Jedi-Präzision im Mittel: 0.83",
+        "Gesamturteil: Namensgraph nicht behalten (2 von 3 Repos; nicht in o/half). Weiter nach dem Urteil oben.",
     ]
     assert any((cache / "jedi").rglob("*.pkl"))  # Ruling 35: Jedi's parso pickles lie below --cache
     assert main(["--work", str(wd.root), "--cache", str(cache), "check-edges", "--sample", "3"]) == 0
     assert [line.split(";")[0] for line in capsys.readouterr().out.splitlines() if "Kanten;" in line] == [
-        "o/half (dev-half): 2 Kanten", "o/shop (dev-shop): 3 Kanten"]
+        "o/half (dev-half): 2 Kanten", "o/more (dev-more): 3 Kanten", "o/shop (dev-shop): 3 Kanten"]
 
 THIN = "Zu wenig Belege: "
 LARGER = "Größere Stichprobe ziehen (`liniennetz check-edges --sample N`) oder "
-TIMING = "`liniennetz graphs --resolver jedi` zuerst an einem Checkout zeitlich messen, dann entscheiden."
+
+def timing(task):
+    """The end of a verdict that asks for the timed Jedi build of task's checkout first (Ruling 58)."""
+    return f"`python -m liniennetz.rig.checks time-jedi {task}` zuerst zeitlich messen, dann entscheiden."
+
+TIMING = timing("t-1")
 
 @pytest.mark.parametrize("check, keep, verdict", [
     (EdgeCheck(8, 2, 0), True, "Namensgraph behalten: Jedi bestätigt 0.80 (8 von 10) ≥ 0.80."),
@@ -677,7 +692,7 @@ TIMING = "`liniennetz graphs --resolver jedi` zuerst an einem Checkout zeitlich 
     (EdgeCheck(0, 0, 3), False, f"{THIN}0 von mindestens 30 nötigen aufgelösten Stellen. {LARGER}{TIMING}"),
 ])
 def test_check_edges_verdict_follows_rulings_25_and_41(check, keep, verdict):
-    assert cli._edge_verdict(check) == (keep, verdict)
+    assert cli._edge_verdict(check, "t-1") == (keep, verdict)
     assert "0.80 unter 0.80" not in verdict
 
 @pytest.mark.parametrize("kept, verdict", [
@@ -866,7 +881,12 @@ def test_freeze_writes_the_preregistration(frozen):
         "engine_config_sha256": sha("strata.json"), "attachments_sha256": f"record={sha('record')}",
         "server_version": "b5000-abc123", "server_model_path": "/m/qwen4.gguf", "server_cmd": "rig/start-strata.sh",
         "tool_protocol": "native", "reasoning_effort": "off", "token_counter": f"server {frozen['stub'].url}/tokenize",
-        "primary": "all", "workers": "1", "swe_gym_revision": "bb94ed9e39bbeb96a7fcbfb533b80f25a7fd59cb"}
+        "primary": "all", "workers": "1", "swe_gym_revision": "bb94ed9e39bbeb96a7fcbfb533b80f25a7fd59cb",
+        "engine_error_outages": "3",
+        "ripgrep_version": subprocess.run(["rg", "--version"], capture_output=True, text=True).stdout.splitlines()[0],
+        **{f"{split}_{part}_sha256": digest for split in ("test", "reserve_a", "reserve_b")
+           for part, digest in pipeline.answer_key_sha256(wd, split).items()},
+        "graph_resolver": "name"}
     assert "## Entscheidungsregel G0" in wd.preregistration_file.read_text()
 
 def write_k4_map(wd, iid, scores=SCORES):
@@ -1016,21 +1036,43 @@ def test_a_preregistration_left_uncommitted_after_the_freeze_is_committed_not_se
         assert main([*setup["args"], "--force"]) == 0
     capsys.readouterr()
     assert main(argv) == 1
+    # Ruling 55: an unintended new freeze is taken back; the first freeze has no committed one to go back to.
+    back = "; kein neuer Freeze gewollt: `git checkout -- work/preregistration.md`" if refreeze else ""
     assert capsys.readouterr().err.strip() == (
         "Start verweigert: Die Vorregistrierung work/preregistration.md ist nicht committet. Wie `liniennetz freeze` "
-        "sagt: `git add work/preregistration.md && git commit -m \"Vorregistrierung Phase 0\"`, dann neu starten.")
+        f"sagt: `git add work/preregistration.md && git commit -m \"Vorregistrierung Phase 0\"`, dann "
+        f"neu starten{back}.")
     commit_all(repo, "Vorregistrierung Phase 0")
     if refreeze:  # the test runs under the old freeze start over, as after every new freeze
         assert main(argv) == 1 and "gehören nicht zur aktuellen Vorregistrierung" in capsys.readouterr().err
         setup["wd"].runs("test").rename(setup["wd"].runs("test").with_name("test-alt"))
     assert main(argv) == 0 and setup["stub"].chats == 1 + refreeze
 
+def test_an_unwanted_new_freeze_is_taken_back_as_run_says(tmp_path, monkeypatch, server, capsys):
+    # Ruling 55: freeze --force by mistake; committed, it would start all finished runs over.
+    setup = freezable(tmp_path, monkeypatch, server)
+    repo = setup["repo"]
+    (repo / ".gitignore").write_text("work/*\n!work/preregistration.md\ncache/\n")
+    commit_all(repo, "Arbeitsverzeichnis wie im Repo")
+    argv = ["--work", "work", "--server", setup["stub"].url, "run", "--split", "test", "--condition", "K0"]
+    assert main(setup["args"]) == 0
+    commit_all(repo, "Vorregistrierung Phase 0")
+    assert main(argv) == 0 and setup["stub"].chats == 1
+    assert main([*setup["args"], "--force", "--workers", "2"]) == 0
+    capsys.readouterr()
+    assert main(argv) == 1 and "kein neuer Freeze gewollt: `git checkout -- work/preregistration.md`" in (
+        capsys.readouterr().err)
+    git(repo, "checkout", "--", "work/preregistration.md")
+    assert main(argv) == 0 and setup["stub"].chats == 1  # the finished run counts under the committed freeze
+
 def stamp(wd, *splits):
     """Marks the logs of splits as made under the current preregistration, as run does."""
     for split in splits:
         wd.run_stamp_file(split).write_text(sha256_file(wd.preregistration_file))
 
-def test_report_on_a_work_dir_with_finished_logs(tmp_path, capsys):
+def test_report_on_a_work_dir_with_finished_logs(tmp_path, monkeypatch, capsys):
+    # The report's format on a frozen split; its guard (Ruling 66) is tested with a real freeze below.
+    monkeypatch.setattr(cli, "_guard_report", lambda wd, split: read_preregistration(wd.preregistration_file))
     wd, cache = Workdir(tmp_path / "work"), tmp_path / "cache"
     g = build_graph(FIX)
     tasks = [Task(f"t{i}", "o/shop", "c" * 40, ISSUE, "") for i in range(1, 6)]
@@ -1169,13 +1211,19 @@ def test_maps_force_stopped_by_an_outage_goes_on_without_force(tmp_path, monkeyp
     assert run("maps", "--kind", "K4")[0] == 0 and run("maps", "--kind", kind)[0] == 0
     serve = stub._post
     stub._post = lambda path, body: (503, {"error": "Loading model"})  # the server is down
+    parts = Workdir(tmp_path / "work").summary_parts_file("o/shop")
+    parts.parent.mkdir(parents=True, exist_ok=True)
+    parts.write_text('{"commit": "c", "path": "shop/api.py", "summary": "alt"}\n')  # of an earlier stopped build
     code, announced, err = run("maps", "--kind", kind, "--force")
     assert code == 2 and err.startswith(cli.SERVER_DOWN)
+    assert parts.exists() == (kind != "K3")
     stub._post, chats = serve, stub.chats
-    code, out, _ = run("maps", "--kind", kind)
+    code, out, err = run("maps", "--kind", kind)
     assert code == 0 and out.startswith(f"Karten {kind}: 4 gebaut, 0 schon vorhanden.")
     assert announced.startswith(f"--force: {deleted}")
     assert (stub.chats > chats) == (kind == "K3")  # K3 sums up and picks anew, not from the old answers
+    if kind == "K3":  # Ruling 58: a line per summed-up file and per map
+        assert "K3 o/shop: Datei 5/5 zusammengefasst" in err and "maps K3: 4/4" in err
 
 def test_maps_k1_force_deletes_no_map_before_the_aider_check(tmp_path, monkeypatch, server, capsys):
     # Ruling 43: a refused K1 build leaves the maps there are.
@@ -1229,3 +1277,365 @@ def test_coverage_of_a_task_searches_the_ball_of_each_fix_function_once(tmp_path
     rows = pipeline.coverage_of_task(task, wd, words, earlier=set())
     assert sorted(searched) == sorted(fixes)
     assert {kind: row["covered_fixes"] for kind, row in rows.items()} == {"K1": 1, "K4": 2, "K4-Vergangenheit": 0}
+
+def test_graphs_count_the_jedi_errors_in_the_stats_and_the_summary(tmp_path, monkeypatch, server, capsys):
+    # Ruling 62: a call site at which Jedi raises stays unresolved; the count goes into stats.jsonl and the summary.
+    from tests.test_graph_build import failing_goto
+    run = fixture_run(tmp_path, monkeypatch, server(), capsys)
+    wd = Workdir(tmp_path / "work")
+    assert "Jedi-Fehler" not in run("graphs")[1]
+    failing_goto(monkeypatch, lambda name, line: name == "billing.py")  # 4 call sites
+    code, out, _ = run("graphs", "--resolver", "jedi")
+    assert code == 0 and "Jedi-Fehler an Aufrufstellen (als unaufgelöst gezählt): 16 in 4 von 4 Straßennetzen" in out
+    stats = pipeline.read_jsonl(wd.graph_stats_file)
+    assert [(s["resolver"], s["jedi_errors"]) for s in stats] == [("name", 0)] * 4 + [("jedi", 4)] * 4
+
+def test_graphs_keep_the_resolver_of_the_existing_graphs_and_refuse_a_mix(tmp_path, monkeypatch, server, capsys):
+    # Ruling 65: a resumed Jedi rebuild without --resolver goes on with Jedi; graphs of two resolvers are refused.
+    run = fixture_run(tmp_path, monkeypatch, server(), capsys)
+    wd = Workdir(tmp_path / "work")
+    iids = [task.instance_id for split in ("dev", "test") for task in wd.tasks(split)]
+    assert {pipeline.graph_resolver(wd.graph_file(iid)) for iid in iids} == {"name"}
+    assert run("graphs", "--resolver", "jedi")[0] == 0
+    wd.graph_file(iids[0]).unlink()  # the rebuild stopped before this graph
+    code, out, _ = run("graphs")
+    assert code == 0 and out.startswith("Straßennetze: 1 gebaut, 3 schon vorhanden.")
+    assert {pipeline.graph_resolver(wd.graph_file(iid)) for iid in iids} == {"jedi"}
+    assert wd.graph(iids[0]).resolver == "jedi"
+    # Stopped between its stats record and its graph file: the file, not the stats, says how it was built.
+    write_json(wd.graph_file(iids[1]), replace(wd.graph(iids[1]), resolver="name").to_json())
+    code, _, err = run("graphs")
+    assert code == 1 and err.strip() == (
+        "Die Straßennetze stammen von verschiedenen Resolvern (jedi 3, name 1). Mit `liniennetz graphs --resolver "
+        "jedi` oder `--resolver name` alle mit einem Resolver bauen, danach `liniennetz labels` und die Karten mit "
+        "--force.")
+    code, out, _ = run("graphs", "--resolver", "jedi")
+    assert code == 0 and out.startswith("Straßennetze: 1 gebaut, 3 schon vorhanden.")
+
+def test_labels_force_deletes_first_and_labels_rebuild_what_is_stale(tmp_path, monkeypatch, server, capsys):
+    # Ruling 63: an aborted labels --force left a silent mix of new and old labels, and labels kept labels by file
+    # existence alone, so a new answer key (fixes.jsonl after select --force) or a rebuilt graph went unnoticed.
+    run = fixture_run(tmp_path, monkeypatch, server(), capsys)
+    wd = Workdir(tmp_path / "work")
+    iids = [task.instance_id for split in ("dev", "test") for task in wd.tasks(split)]
+    saved = pipeline.read_json(wd.labels_file(iids[0]))
+    assert saved["graph_sha256"] == sha256_file(wd.graph_file(iids[0])) and len(saved["fixes_sha256"]) == 64
+    label, built = pipeline.label_target, []
+    def stops_after_two(task, *args):
+        if len(built) == 2:
+            raise KeyboardInterrupt  # Ctrl+C, an OOM kill of a pool worker or a reboot
+        built.append(task.instance_id)
+        label(task, *args)
+    monkeypatch.setattr(cli, "label_target", stops_after_two)
+    with pytest.raises(KeyboardInterrupt):
+        run("labels", "--force")
+    assert "--force: 4 Labels samt Pool-Labels gelöscht" in capsys.readouterr().out
+    assert sorted(iid for iid in iids if wd.labels_file(iid).exists()) == sorted(built)
+    assert not any(wd.pool_labels_file(iid).exists() for iid in iids if iid not in built)
+    monkeypatch.setattr(cli, "label_target", label)
+    assert run("labels")[1].startswith("Labels: 2 gebaut, 2 schon vorhanden.")
+    # A sharpened gold rule: select --force writes new fix functions, which labels takes over without --force. The
+    # task is in the pool of every task of its repo, so their pool labels, from which K4 is built, are stale too.
+    fixes = pipeline.read_jsonl(wd.fixes_file)
+    changed = next(record for record in fixes if record["instance_id"] == iids[0])
+    changed["fixes"] = [*changed["fixes"], "shop/pricing.py::compute_total"]
+    pipeline.write_jsonl(wd.fixes_file, fixes)
+    code, out, _ = run("labels")
+    assert code == 0 and out.startswith("4 Labels sind veraltet (andere Fix-Funktionen oder ein anderes Straßennetz) "
+                                        "und werden neu gebaut.\nLabels: 4 gebaut, 0 schon vorhanden.")
+    assert sorted(wd.labels(iids[0]).fixes) == sorted(changed["fixes"])
+    assert {iids[0]: sorted(changed["fixes"])}.items() <= {
+        labels.instance_id: sorted(labels.fixes) for labels in wd.pool_labels(iids[1])}.items()
+    assert run("labels")[1].startswith("Labels: 0 gebaut, 4 schon vorhanden.")
+    assert run("graphs", "--resolver", "jedi")[0] == 0  # the graph files change, so the labels are stale
+    assert run("labels")[1].startswith("4 Labels sind veraltet")
+
+def test_freeze_pins_the_answer_key_and_run_and_report_refuse_a_changed_one(frozen, capsys):
+    # Ruling 63: fix functions, graphs and labels are scoring and run inputs; changed after the freeze, they would
+    # silently change gold sets, hard flags and the maps' graph. run and report refuse them on the frozen splits.
+    wd, repo = frozen["wd"], frozen["repo"]
+    entries = read_preregistration(wd.preregistration_file)
+    graph_listing = f"graphs/test-1.json  {sha256_file(wd.graph_file('test-1'))}\n"
+    assert entries["test_graphs_sha256"] == hashlib.sha256(graph_listing.encode()).hexdigest()
+    labels_listing = f"labels/test-1.json  {sha256_file(wd.labels_file('test-1'))}\n"
+    assert entries["test_labels_sha256"] == hashlib.sha256(labels_listing.encode()).hexdigest()
+    assert entries["test_fixes_sha256"] == pipeline.fixes_sha256({})  # the fixture has no fixes.jsonl
+    assert entries["graph_resolver"] == "name"
+    run_test = ["--work", "work", "--server", frozen["stub"].url, "run", "--split", "test", "--condition", "K0"]
+    report = ["--work", "work", "--cache", str(repo / "cache"), "report", "--split", "test"]
+    assert main(run_test) == 0 and main(report) == 0
+    capsys.readouterr()
+    labels = wd.labels_file("test-1")
+    kept = labels.read_text()
+    write_json(labels, {**json.loads(kept), "hard": not json.loads(kept)["hard"]})  # labels --force after the freeze
+    changed = pipeline.labels_sha256(wd, "test")
+    for argv in (run_test, report):
+        assert main(argv) == 1
+        assert capsys.readouterr().err.strip() == (
+            f"Start verweigert: Die Labels von test weichen vom Freeze ab (SHA-256 {changed}, "
+            f"eingefroren {entries['test_labels_sha256']}). Fix-Funktionen, Straßennetze und Labels werden vor dem "
+            f"Freeze gebaut und danach nie neu: die eingefrorenen zurückholen; ein neuer Freeze startet alle Läufe von "
+            f"vorn.")
+    labels.write_text(kept)
+    graph = wd.graph_file("test-1")
+    write_json(graph, {**json.loads(graph.read_text()), "resolver": "jedi"})  # graphs --resolver jedi after it
+    assert main(run_test) == 1 and "Die Straßennetze von test weichen vom Freeze ab" in capsys.readouterr().err
+    assert main(report) == 1 and "Die Straßennetze von test weichen vom Freeze ab" in capsys.readouterr().err
+    pipeline.write_jsonl(wd.fixes_file, [{"instance_id": "test-1", "repo": "o/shop", "fixes": ["x.py::f"]}])
+    assert main(report) == 1 and "Die Fix-Funktionen von test weichen vom Freeze ab" in capsys.readouterr().err
+
+def test_report_on_a_frozen_split_is_guarded_like_run(frozen, capsys):
+    # Ruling 66: a scoring change after the freeze (here an uncommitted one) would silently change G0 while the report
+    # looked preregistered; the metadata names the commit the report ran on next to the frozen one.
+    repo, wd = frozen["repo"], frozen["wd"]
+    report = ["--work", "work", "--cache", str(repo / "cache"), "report", "--split", "test"]
+    assert main(["--work", "work", "--server", frozen["stub"].url, "run", "--split", "test", "--condition", "K0"]) == 0
+    assert main(report) == 0
+    out = capsys.readouterr().out
+    assert f"- git_commit: {frozen['commit']}" in out and f"- report_git_commit: {frozen['commit']}" in out
+    assert f"- test_sha256: {sha256_file(wd.tasks_file('test'))}" in out
+    (repo / "code.py").write_text("G0_STOP = -50\n")
+    assert main(report) == 1 and "Start verweigert: Uncommittete Änderungen (1, etwa M code.py)." in (
+        capsys.readouterr().err)
+    commit_all(repo, "Auswertung geändert")
+    assert main(report) == 1 and "seit dem eingefrorenen Commit" in capsys.readouterr().err
+    git(repo, "reset", "-q", "--hard", frozen["commit"])
+    wd.tasks_file("test").write_text("")
+    assert main(report) == 1 and "SHA-256 von test.jsonl ist" in capsys.readouterr().err
+    wd.preregistration_file.unlink()
+    assert main(report) == 1 and "Keine Vorregistrierung" in capsys.readouterr().err
+
+def test_a_task_that_keeps_taking_the_engine_down_is_logged_as_engine_error(tmp_path):
+    # Ruling 68: decoding is deterministic, so a prompt that kills the engine does so on every retry. The outages are
+    # counted per task and condition next to the runs; after max_outages the next start logs engine_error, a miss.
+    task = Task("t1", "o/shop", "c", ISSUE, "")
+    for n in (1, 2):
+        with pytest.raises(ServerDown) as caught:
+            run_condition("K4", [task], context(), FakeLLM([ServerDown("HTTP 503")]), tmp_path, words, max_outages=2)
+        assert str(caught.value) == f"Aufgabe t1, Bedingung K4 ({n}. Ausfall): HTTP 503"
+    assert [(r["instance_id"], r["condition"]) for r in pipeline.read_jsonl(tmp_path / "outages.jsonl")] == [
+        ("t1", "K4")] * 2
+    llm = FakeLLM([])
+    [record] = run_condition("K4", [task], context(), llm, tmp_path, words, max_outages=2)
+    assert (record["status"], record["acc5"], record["answer"], llm.calls) == ("engine_error", False, [], [])
+    log = tmp_path / "K4" / "t1.jsonl"
+    start = pipeline.logged_start(log)
+    assert start["prompt_sha256"] == prompt_hash() and start["map_sha256"] is not None
+    assert [event["kind"] for event in pipeline.read_jsonl(log)] == ["start", "engine_error", "result"]
+    assert run_condition("K4", [task], context(), FakeLLM([]), tmp_path, words, max_outages=2) == [record]
+
+def test_run_names_the_task_of_an_outage_and_logs_engine_error_after_three(tmp_path, server, capsys):
+    wd, cache = runnable(tmp_path, "dev-1")
+    stub = server()
+    serve = stub._post
+    stub._post = lambda path, body: (503, {"error": "non-finite"}) if path.endswith("/completions") else serve(path,
+                                                                                                             body)
+    run = ["--work", str(wd.root), "--cache", str(cache), "--server", stub.url, "run", "--split", "dev", "--condition",
+           "K0"]
+    for n in (1, 2, 3):
+        assert main(run) == 2
+        marker, cause = capsys.readouterr().err.splitlines()[:2]
+        assert marker == cli.SERVER_DOWN and cause.startswith(f"Aufgabe dev-1, Bedingung K0 ({n}. Ausfall): ")
+    assert main(run) == 0 and "K0: 1 Läufe (engine_error 1)" in capsys.readouterr().out
+    assert main(["--work", str(wd.root), "--cache", str(cache), "report", "--split", "dev"]) == 0
+    assert ("- engine_errors: K0 1 (Aufgabe brachte die Engine 3-mal zu Fall; als Fehltreffer gezählt)"
+            in capsys.readouterr().out)
+    assert main([*run, "--force"]) == 2  # on dev, --force tries the task again
+
+def test_run_on_test_takes_the_frozen_number_of_outages_before_engine_error(frozen, capsys):
+    path = frozen["wd"].preregistration_file
+    path.write_text(path.read_text().replace("- engine_error_outages: 3", "- engine_error_outages: 1"))
+    stub = frozen["stub"]
+    serve = stub._post
+    stub._post = lambda path, body: (503, {}) if path.endswith("/completions") else serve(path, body)
+    argv = ["--work", "work", "--server", stub.url, "run", "--split", "test", "--condition", "K0"]
+    assert main(argv) == 2 and "Aufgabe test-1, Bedingung K0 (1. Ausfall)" in capsys.readouterr().err
+    assert main(argv) == 0 and "K0: 1 Läufe (engine_error 1)" in capsys.readouterr().out
+
+@pytest.mark.parametrize("command", [["run", "--split", "dev", "--condition", "K0"], ["check-determinism", "--n", "1"]])
+def test_a_second_run_on_the_work_dir_is_refused_while_the_first_holds_the_lock(tmp_path, server, capsys, command):
+    # Ruling 69: two processes doubled every run and interleaved their logs silently, which still passed as finished.
+    import fcntl
+    wd, cache = runnable(tmp_path, "dev-1")
+    stub = server()
+    argv = ["--work", str(wd.root), "--cache", str(cache), "--server", stub.url, *command]
+    lock = wd.root / "runs" / ".lock"
+    lock.parent.mkdir(parents=True)
+    with lock.open("w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        held.write("4711\n")
+        held.flush()
+        assert main(argv) == 1
+        assert capsys.readouterr().err.strip() == (
+            f"Start verweigert: Ein anderer Prozess (PID 4711) läuft schon auf {wd.root / 'runs'} (Sperre {lock}). "
+            f"Zwei zugleich ließen jede Aufgabe doppelt laufen und mischten die Protokolle: warten, bis er endet, oder "
+            f"ihn beenden.")
+        assert stub.chats == 0
+    assert main(argv) == 0 and stub.chats > 0
+    assert lock.read_text() == f"{os.getpid()}\n"
+
+def fake_rg(tmp_path, monkeypatch, version):
+    """rg on PATH as shutil.which finds it: a script that prints version as `rg --version`; None for no rg."""
+    which = shutil.which
+    path = None
+    if version is not None:
+        path = tmp_path / "fake-rg"
+        path.write_text(f"#!/bin/sh\necho '{version}'\necho\necho 'features:+pcre2'\n")
+        path.chmod(0o755)
+    monkeypatch.setattr(cli.shutil, "which",
+                        lambda name: (str(path) if path else None) if name == "rg" else which(name))
+
+def test_freeze_needs_ripgrep_and_records_its_version(tmp_path, monkeypatch, server, capsys):
+    # Ruling 70: without rg every suche fails; its version defines the ignore and binary rules of the search.
+    setup = freezable(tmp_path, monkeypatch, server)
+    fake_rg(tmp_path, monkeypatch, None)
+    assert main(setup["args"]) == 1
+    assert capsys.readouterr().err.strip() == ("Freeze verweigert: ripgrep (rg) ist nicht installiert; die Suche der "
+                                                "Läufe braucht es (Runbook Abschnitt 1).")
+    fake_rg(tmp_path, monkeypatch, "ripgrep 14.1.1")
+    assert main(setup["args"]) == 0
+    assert read_preregistration(setup["wd"].preregistration_file)["ripgrep_version"] == "ripgrep 14.1.1"
+
+@pytest.mark.parametrize("change, message", [
+    (lambda stub, tmp, mp: fake_rg(tmp, mp, None),
+     "Start verweigert: ripgrep (rg) ist nicht installiert; eingefroren ist ripgrep 14.1.1."),
+    (lambda stub, tmp, mp: fake_rg(tmp, mp, "ripgrep 15.0.0"),
+     "Start verweigert: ripgrep ist ripgrep 15.0.0, eingefroren ist ripgrep 14.1.1."),
+    (lambda stub, tmp, mp: stub.props.update(model_path="/m/other.gguf"),
+     "Start verweigert: Der Server lädt /m/other.gguf (/props model_path), eingefroren ist /m/qwen4.gguf."),
+    (lambda stub, tmp, mp: stub.props.pop("model_path"),
+     "Start verweigert: Der Server lädt kein model_path in /props (/props model_path), eingefroren ist "
+     "/m/qwen4.gguf."),
+    (lambda stub, tmp, mp: stub.props.update(build_info="b5001-def456"),
+     "Start verweigert: Der Server meldet build_info b5001-def456, eingefroren ist b5000-abc123."),
+])
+def test_run_on_test_refuses_another_engine_or_ripgrep_than_the_frozen(tmp_path, monkeypatch, server, capsys, change,
+                                                                        message):
+    # Ruling 70: the spec refuses test runs when the model file or the server start changes; ripgrep is frozen too.
+    setup = freezable(tmp_path, monkeypatch, server)
+    fake_rg(tmp_path, monkeypatch, "ripgrep 14.1.1")
+    assert main(setup["args"]) == 0
+    change(setup["stub"], tmp_path, monkeypatch)
+    capsys.readouterr()
+    assert main(["--work", "work", "--server", setup["stub"].url, "run", "--split", "test", "--condition", "K0"]) == 1
+    assert capsys.readouterr().err.strip() == message and setup["stub"].chats == 0
+
+class K3Down(K3Model):
+    """K3Model, but the server goes down at the summary call number down (from 1)."""
+
+    def __init__(self, down):
+        super().__init__()
+        self.down, self.summaries = down, 0
+
+    def chat(self, messages, tools=None, max_tokens=1024):
+        if "JSON-Liste" not in messages[-1]["content"]:
+            self.summaries += 1
+            if self.summaries == self.down:
+                raise ServerDown("Engine nicht geladen")
+        return super().chat(messages, tools, max_tokens)
+
+def test_k3_saves_each_summary_at_once_and_a_new_start_reuses_them(tmp_path):
+    # Ruling 58: an outage in the middle of pandas lost up to an hour of summaries; a progress line per file and map.
+    cache, (commit,) = make_mirror(tmp_path)
+    wd, task = Workdir(tmp_path / "work"), Task("t1", "o/shop", commit, ISSUE, "")
+    tree = pipeline.checkout(pipeline.github_url(task.repo), commit, cache)
+    write_json(wd.graph_file("t1"), build_graph(tree).to_json())
+    lines = []
+    with pytest.raises(ServerDown):
+        build_k3_maps([task], wd, cache, K3Down(3), words, progress=lines.append)
+    assert lines == ["K3 o/shop: Datei 1/5 zusammengefasst", "K3 o/shop: Datei 2/5 zusammengefasst"]
+    assert len(pipeline.read_jsonl(wd.summary_parts_file("o/shop"))) == 2
+    model, lines = K3Down(0), []
+    assert build_k3_maps([task], wd, cache, model, words, progress=lines.append) == 1
+    assert model.summaries == 3  # the two saved summaries are not asked for again
+    assert lines == [*(f"K3 o/shop: Datei {n}/5 zusammengefasst" for n in (3, 4, 5)), "maps K3: 1/1 (t1)"]
+    assert len(pipeline.read_json(wd.summaries_file("o/shop"))["summaries"]) == 5
+    assert not wd.summary_parts_file("o/shop").exists()
+
+def test_coverage_force_stopped_by_an_outage_computes_anew_without_force(tmp_path, monkeypatch, server, capsys):
+    # Ruling 58: coverage --force kept the old coverage.json until its end, so after an outage a new start without
+    # --force printed the old numbers.
+    stub = server()
+    run = fixture_run(tmp_path, monkeypatch, stub, capsys)
+    assert run("maps", "--kind", "K4")[0] == 0 and run("coverage")[0] == 0
+    covered = cli.coverage_of_task
+    def down(*args):
+        raise ServerDown("Server nicht bereit (HTTP 503) beim Zählen der Tokens")
+    monkeypatch.setattr(cli, "coverage_of_task", down)
+    code, out, err = run("coverage", "--force")
+    assert code == 2 and err.startswith(cli.SERVER_DOWN)
+    assert out.startswith("--force: Abdeckung gelöscht, sie wird neu gerechnet; nach einem Abbruch ohne --force "
+                          "fortsetzen.")
+    assert not (tmp_path / "work" / "coverage.json").exists()
+    monkeypatch.setattr(cli, "coverage_of_task", covered)
+    code, out, _ = run("coverage")
+    assert code == 0 and not out.startswith("Abdeckung liegt schon vor") and "| K4 | 4 |" in out
+
+def test_check_determinism_runs_pass_b_in_reverse_order_with_a_line_per_run(tmp_path, monkeypatch, server, capsys):
+    # rig-10: in the same order each task followed the same predecessor in both passes, which hid a dependence on the
+    # tasks before it. Ruling 58: a progress line per run.
+    run = fixture_run(tmp_path, monkeypatch, server(), capsys)
+    first, second = sorted(task.instance_id for task in Workdir(tmp_path / "work").tasks("dev"))
+    code, out, err = run("check-determinism", "--n", "2")
+    assert code == 0 and "Übereinstimmung von K0 auf 2 Dev-Aufgaben: 1.00" in out
+    assert err.splitlines() == [f"check-determinism a: 1/2 ({first} ok)", f"check-determinism a: 2/2 ({second} ok)",
+                                f"check-determinism b: 1/2 ({second} ok)", f"check-determinism b: 2/2 ({first} ok)"]
+
+@pytest.mark.parametrize("argv", [
+    ["check-edges", "--sample", "0"], ["check-edges", "--sample", "-1"], ["labels", "--sample", "-2"],
+    ["check-determinism", "--n", "0"], ["run", "--split", "dev", "--condition", "K0", "--limit", "-1"],
+    ["run", "--split", "dev", "--condition", "K0", "--workers", "0"], ["--jobs", "0", "graphs"],
+    ["graphs", "--jobs", "0"], ["freeze", "--gguf", "x", "--server-cmd", "s", "--workers", "0"],
+    ["check-edges", "--sample", "zehn"],
+])
+def test_numeric_options_take_only_positive_numbers(capsys, argv):
+    # quality-6: 0 and negative numbers ended in tracebacks or silently dropped tasks (run --limit -1).
+    with pytest.raises(SystemExit) as exc:
+        main(argv)
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and ("muss mindestens 1 sein" in err or "keine ganze Zahl: 'zehn'" in err)
+
+@pytest.mark.parametrize("argv, texts", [
+    (["run", "--help"], ["auf test und den Reserven aus der Vorregistrierung", "K0 ohne Karte", "dev für den Piloten"]),
+    (["maps", "--help"], ["K1 Aider", "K4s strenges Orakel"]),
+    (["report", "--help"], ["auszuwertender Split"]),
+])
+def test_help_names_the_choices_and_where_the_settings_come_from(capsys, argv, texts):
+    # quality-10: on test and the reserves --tool-protocol and --reasoning-effort come from the preregistration.
+    with pytest.raises(SystemExit):
+        main(argv)
+    out = " ".join(capsys.readouterr().out.split())
+    assert all(text in out for text in texts)
+    if argv[0] == "run":
+        assert out.count("auf test und den Reserven aus der Vorregistrierung") == 3  # protocol, effort, workers
+
+def test_runs_on_test_take_protocol_and_effort_from_the_freeze_without_flags(tmp_path, monkeypatch, server, capsys):
+    # quality-2: runbook section 3 and night.sh pass no protocol flag; the frozen text protocol must apply.
+    setup = freezable(tmp_path, monkeypatch, server)
+    stub = setup["stub"]
+    assert main([*setup["args"], "--tool-protocol", "text", "--reasoning-effort", "high"]) == 0
+    assert main(["--work", "work", "--server", stub.url, "run", "--split", "test", "--condition", "K0"]) == 0
+    # The text protocol offers the stub no tools, so it never gets a call of antworte: 30 steps, no answer.
+    assert stub.chats == 30 and not any("tools" in body for body in stub.bodies)
+    assert {body["reasoning_effort"] for body in stub.bodies} == {"high"}
+    start = pipeline.logged_start(setup["wd"].runs("test") / "K0" / "test-1.jsonl")
+    assert (start["tool_protocol"], start["reasoning_effort"]) == ("text", "high")
+
+def test_k0_and_k4s_run_on_their_subsamples_of_test(tmp_path, monkeypatch, server, capsys):
+    # quality-4: without the subsamples about 690 more runs; every test split here is smaller than 150.
+    setup = freezable(tmp_path, monkeypatch, server)
+    wd = setup["wd"]
+    tasks = [Task(f"test-{i}", "o/shop", "c" * 40, ISSUE, "") for i in (1, 2, 3)]
+    save_tasks_jsonl(tasks, wd.tasks_file("test"))
+    for task in tasks:
+        write_json(wd.graph_file(task.instance_id), wd.graph("test-1").to_json())
+        write_json(wd.labels_file(task.instance_id), {**pipeline.read_json(wd.labels_file("test-1")),
+                                                      "instance_id": task.instance_id})
+        for kind in ("K1", "K3", "K4", "K4s"):
+            write_json(wd.map_file(kind, task.instance_id), {
+                **build_map(kind, SCORES, wd.graph(task.instance_id), words, budget=10_000).to_json(), "tokens": 0})
+    assert main(setup["args"]) == 0
+    monkeypatch.setattr(cli, "_SUBSAMPLES", {"K0": 1, "K4s": 2})
+    assert main(["--work", "work", "--server", setup["stub"].url, "run", "--split", "test", "--condition", "all"]) == 0
+    logs = {c: len(list((wd.runs("test") / c).glob("*.jsonl"))) for c in ("K0", "K1", "K3", "K4", "K4s")}
+    assert logs == {"K0": 1, "K1": 3, "K3": 3, "K4": 3, "K4s": 2}

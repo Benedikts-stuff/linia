@@ -4,7 +4,8 @@ from tests.helpers import FIX
 
 import jedi
 from liniennetz.config import AMBIGUOUS_MAX_CANDIDATES
-from liniennetz.graph.build import CallSite, extract_calls, import_bindings, index_functions, module_imports
+from liniennetz.graph.build import (CallSite, extract_calls, import_bindings, index_functions, module_imports,
+                                    outside_names)
 from liniennetz.graph.resolve import EdgeCheck, JediResolver, NameResolver, jedi_edge_check, jedi_precision
 
 EXPECTED = [
@@ -451,3 +452,88 @@ def test_jedi_precision_needs_edges(tmp_path):
     write(tmp_path, {"m.py": "def f():\n    pass\n"})
     with pytest.raises(ValueError, match="Kanten"):
         jedi_precision(tmp_path, build_graph(tmp_path))
+
+# Ruling 62: an exception that Jedi raises at one call site leaves that site unresolved and is counted, so one bad
+# site no longer ends the build of a whole checkout (pandas: 2.7 % of the sites raise inside goto).
+
+def failing_goto(monkeypatch, fails):
+    """jedi.Script.goto raises at the call sites for which fails(path, line) is true, as Jedi does on pandas."""
+    goto = jedi.Script.goto
+    def flaky(self, line, column, **kwargs):
+        if fails(self.path.name, line):
+            raise AttributeError("lambda is not named.")
+        return goto(self, line, column, **kwargs)
+    monkeypatch.setattr(jedi.Script, "goto", flaky)
+
+def test_a_jedi_error_at_a_call_site_leaves_it_unresolved_and_is_counted(monkeypatch):
+    failing_goto(monkeypatch, lambda name, line: name == "billing.py")  # render_pdf -> build_lines -> compute_total
+    g = build_graph(FIX, resolver="jedi")
+    assert edges(g) == [edge for edge in EXPECTED if not edge[0].startswith("shop/billing.py")]
+    billing = sum(len(sites) for nid, sites in extract_calls(FIX, g.nodes).items() if nid.startswith("shop/billing"))
+    assert (g.resolver, g.jedi_errors, billing) == ("jedi", billing, 4)
+    assert (build_graph(FIX).resolver, build_graph(FIX).jedi_errors) == ("name", 0)
+
+def test_the_edge_check_counts_a_jedi_error_as_unresolved(tmp_path, monkeypatch):
+    write(tmp_path, {"m.py": EDGE_CHECK})
+    g = build_graph(tmp_path)
+    failing_goto(monkeypatch, lambda name, line: True)
+    assert jedi_edge_check(tmp_path, g) == EdgeCheck(confirmed=0, contradicted=0, unresolved=3)
+
+# Ruling 64: the attribute-call analogue of Ruling 37. list.append and OmegaConf.create made hubs in hydra's name graph.
+HUBS = {
+    "conf/__init__.py": "",
+    "conf/loader.py": "class Loader:\n" + "".join(f"    def {name}(self):\n        pass\n\n"
+                                                for name in ("create", "merge", "append", "extend")),
+    "ns/tool.py": "def load():\n    pass\n\ndef save():\n    pass\n",  # ns has no __init__.py: a namespace package
+    "app/__init__.py": "",
+    "app/main.py": (
+        "import numpy as np\n"
+        "import ns.tool as tool\n"
+        "from omegaconf import OmegaConf\n"
+        "from conf.loader import Loader\n"
+        "try:\n"
+        "    import simplejson as conf\n"
+        "except ImportError:\n"
+        "    import conf\n"           # bound to the repo too, not only to a module outside it
+        "\n"
+        "class Box(Loader):\n"
+        "    def put(self, items):\n"
+        "        items.append(1)\n"   # a list's append: only Box.append of this file
+        "\n"
+        "    def append(self, item):\n"
+        "        pass\n"
+        "\n"
+        "def build():\n"
+        "    OmegaConf.merge()\n"     # receiver bound to an import from outside the repo: no edge
+        "    np.load()\n"             # the same for import numpy as np
+        "    tool.save()\n"           # the repo's namespace package: plan rule 1
+        "    conf.create()\n"         # bound to the repo as well: plan rule 1
+    ),
+    "app/use.py": (
+        "from conf.loader import Loader\n"
+        "\n"
+        "def fill(items, cls):\n"
+        "    items.append(1)\n"       # no candidate in this file: nothing, although conf/loader.py is imported
+        "    cls.extend(2)\n"         # cls is no other receiver: plan rule 1
+    ),
+}
+
+def test_attribute_calls_on_outside_imports_and_container_methods_link_no_hubs(tmp_path):
+    write(tmp_path, HUBS)
+    assert edges(build_graph(tmp_path)) == [
+        ("app/main.py::Box.put", "app/main.py::Box.append"),
+        ("app/main.py::build", "conf/loader.py::Loader.create"),
+        ("app/main.py::build", "ns/tool.py::save"),
+        ("app/use.py::fill", "conf/loader.py::Loader.extend"),
+    ]
+    assert outside_names(tmp_path, "app/main.py") == {"np", "OmegaConf"}
+
+def test_a_jedi_error_while_reading_a_find_counts_too(tmp_path):
+    # Jedi infers the type of a find lazily, so reading it can raise as goto does.
+    class Broken:
+        def __getattr__(self, name):
+            raise KeyError("numpy/_globals.py")
+    write(tmp_path, {"m.py": "def f():\n    pass\n"})
+    nodes, _ = index_functions(tmp_path)
+    resolver = JediResolver(tmp_path, nodes)
+    assert resolver.nodes_of([Broken(), Broken()]) == set() and resolver.errors == 1

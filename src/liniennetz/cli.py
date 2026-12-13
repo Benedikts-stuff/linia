@@ -10,14 +10,16 @@ server outage (a new start resumes). Every server outage first prints the line S
 from __future__ import annotations
 
 import argparse
+import fcntl
 import os
 import random
 import shutil
 import subprocess
 import sys
 from collections import Counter, defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
@@ -27,8 +29,8 @@ from urllib.parse import urlsplit
 
 import jedi
 
-from liniennetz.config import (AIDER_VERSION, CONDITIONS, K0_SUBSAMPLE, K4S_SUBSAMPLE, MAX_FIX_FUNCTIONS,
-                               REASONING_EFFORTS, SEED, SPLIT_SIZES, SWE_GYM_REVISION)
+from liniennetz.config import (AIDER_VERSION, CONDITIONS, ENGINE_ERROR_OUTAGES, K0_SUBSAMPLE, K4S_SUBSAMPLE,
+                               MAX_FIX_FUNCTIONS, REASONING_EFFORTS, SEED, SPLIT_SIZES, SWE_GYM_REVISION)
 from liniennetz.data.repos import CommitNotFound, checkout, commit_time, github_url
 from liniennetz.data.select import Selection, select_tasks, subsample, write_selection
 from liniennetz.data.tasks import Task, load_swe_gym, load_tasks_jsonl, save_tasks_jsonl
@@ -39,10 +41,11 @@ from liniennetz.harness.agent import prompt_hash, system_prompt
 from liniennetz.harness.llm import ServerDown, ServerTokenCounter, engine_marker, llama_token_counter
 from liniennetz.harness.log import RunLogger
 from liniennetz.maps.aider_map import aider_version
-from liniennetz.pipeline import (MAP_KINDS, PAST_MAP, Meter, Workdir, agreement, append_jsonl,
-                                 build_k3_maps, build_map_file, build_task_graph, check_health, coverage_of_task,
-                                 evaluate_run, label_target, load_context, logged_prompt, logged_result, make_client,
-                                 maps_sha256, named_sha256, preregistration_text, probe_tools, read_json, read_jsonl,
+from liniennetz.pipeline import (ENGINE_ERROR, MAP_KINDS, PAST_MAP, Meter, Workdir, agreement, answer_key_sha256,
+                                 append_jsonl, build_k3_maps, build_map_file, build_task_graph, check_health,
+                                 coverage_of_task, evaluate_run, forget_outages, graph_resolver, label_target,
+                                 labels_current, load_context, logged_prompt, logged_result, make_client, maps_sha256,
+                                 named_sha256, preregistration_text, probe_tools, read_json, read_jsonl,
                                  read_preregistration, round_robin, run_condition, run_map, server_props, sha256_file,
                                  sha256_path, stale_logs, task_fixes, write_json, write_jsonl)
 
@@ -119,12 +122,14 @@ def cmd_select(args: argparse.Namespace) -> int:
 def cmd_graphs(args: argparse.Namespace) -> int:
     """Straßennetze of the tasks of all splits, with the parse share of the patched files and build times.
 
-    A resolver given explicitly also rebuilds the graphs that another resolver built.
+    A resolver given explicitly also rebuilds the graphs that another resolver built. Without --resolver, graphs
+    builds with the resolver of the existing graphs, so a resumed Jedi rebuild goes on with Jedi, and refuses graphs
+    of different resolvers (Ruling 65); without any graph, with the name resolver.
     """
     wd = Workdir(args.work)
     tasks = _split_tasks(wd, _SPLITS)
-    resolver = args.resolver or "name"
-    built_with = {s["instance_id"]: s["resolver"] for s in _graph_stats(wd, tasks)}
+    built_with = _graph_resolvers(wd, tasks)
+    resolver = args.resolver or _resolver_of(built_with)
     replaced = {iid for iid, used in built_with.items() if args.resolver and used != resolver}
     todo = [task for task in tasks
             if args.force or task.instance_id in replaced or not wd.graph_file(task.instance_id).exists()]
@@ -142,11 +147,21 @@ def cmd_graphs(args: argparse.Namespace) -> int:
         slowest = max(stats, key=lambda s: s["seconds"])
         print(f"Bauzeit je Aufgabe: Mittel {mean(s['seconds'] for s in stats):.1f} s, "
               f"Maximum {slowest['seconds']:.1f} s ({slowest['instance_id']})")
+    if jedi_built := [s for s in stats if s["resolver"] == "jedi"]:
+        errors = [s.get("jedi_errors", 0) for s in jedi_built]
+        print(f"Jedi-Fehler an Aufrufstellen (als unaufgelöst gezählt): {sum(errors)} in "
+              f"{sum(n > 0 for n in errors)} von {len(jedi_built)} Straßennetzen")
     return 0
 
 
 def cmd_labels(args: argparse.Namespace) -> int:
-    """Labels of all tasks and of their ideal-map pools; with --sample, N dev tasks to check by hand."""
+    """Labels of all tasks and of their ideal-map pools; with --sample, N dev tasks to check by hand.
+
+    Saved labels are kept only while they are current (labels_current): built from the task's graph file as it is
+    and from the fix functions of the task and its pool as fixes.jsonl gives them; stale ones are built anew (Ruling
+    63). With --force the labels and pool labels of the targets are deleted before the build (_drop_labels), so a
+    forced build that stops goes on with a new start without --force.
+    """
     wd = Workdir(args.work)
     tasks = _split_tasks(wd, _SPLITS)
     targets = tasks
@@ -155,16 +170,25 @@ def cmd_labels(args: argparse.Namespace) -> int:
         targets = random.Random(SEED).sample(dev, min(args.sample, len(dev)))
     _require(wd.graph_file, targets, "Straßennetze", "liniennetz graphs")
     _require_paths([wd.fixes_file, wd.pool_file], "Fix-Funktionen", "liniennetz select")
-    todo = [task for task in targets if args.force or not wd.labels_file(task.instance_id).exists()]
+    fixes = wd.fixes()
+    pools: dict[str, list[Task]] = defaultdict(list)
+    for task in load_tasks_jsonl(wd.pool_file):
+        pools[task.repo].append(replace(task, patch=""))  # labels need no patches; less to send to the pool
+
+    def pool_fixes(task: Task) -> dict[str, list[str]]:
+        return {other.instance_id: fixes[other.instance_id] for other in [*pools[task.repo], task]}
+
+    if args.force:
+        _drop_labels(wd, targets)
+    stale = [task for task in targets if wd.labels_file(task.instance_id).exists()
+             and not labels_current(wd, task.instance_id, pool_fixes(task))]
+    if stale:
+        print(f"{len(stale)} Labels sind veraltet (andere Fix-Funktionen oder ein anderes Straßennetz) und werden neu "
+              f"gebaut.", flush=True)
+    rebuilt = {task.instance_id for task in stale}
+    todo = [task for task in targets
+            if task.instance_id in rebuilt or not wd.labels_file(task.instance_id).exists()]
     if todo:
-        fixes = wd.fixes()
-        pools: dict[str, list[Task]] = defaultdict(list)
-        for task in load_tasks_jsonl(wd.pool_file):
-            pools[task.repo].append(replace(task, patch=""))  # labels need no patches; less to send to the pool
-
-        def pool_fixes(task: Task) -> dict[str, list[str]]:
-            return {other.instance_id: fixes[other.instance_id] for other in [*pools[task.repo], task]}
-
         jobs = [(task, pools[task.repo], pool_fixes(task), wd) for task in todo]
         _each(label_target, jobs, args.jobs, "labels", args.cache)
     if args.sample:
@@ -194,7 +218,7 @@ def cmd_maps(args: argparse.Namespace) -> int:
         _drop_maps(wd, args.kind, tasks)
     if args.kind == "K3":
         llm = make_client(args.server, _protocol(args), _effort(_effort_name(args)))
-        built = build_k3_maps(tasks, wd, args.cache, llm, llama_token_counter(args.server))
+        built = build_k3_maps(tasks, wd, args.cache, llm, llama_token_counter(args.server), progress=_say)
     else:
         if args.kind == "K1":
             _fetch_commits(todo, args.cache)
@@ -207,7 +231,10 @@ def cmd_maps(args: argparse.Namespace) -> int:
 
 
 def cmd_coverage(args: argparse.Namespace) -> int:
-    """Offline-Vortest: share of the tasks whose fix functions each kind of map covers, then of the fix functions."""
+    """Offline-Vortest: share of the tasks whose fix functions each kind of map covers, then of the fix functions.
+
+    With --force the saved coverage is deleted first (Ruling 58), so a new start after a stop computes anew.
+    """
     wd = Workdir(args.work)
     path = wd.root / "coverage.json"
     if path.exists() and not args.force:
@@ -216,6 +243,10 @@ def cmd_coverage(args: argparse.Namespace) -> int:
         return 0
     tasks = _split_tasks(wd, _MAPPED_SPLITS)
     _require(wd.labels_file, tasks, "Labels", "liniennetz labels")
+    if args.force and path.exists():
+        path.unlink()
+        print("--force: Abdeckung gelöscht, sie wird neu gerechnet; nach einem Abbruch ohne --force fortsetzen.",
+              flush=True)
     pool = load_tasks_jsonl(wd.pool_file)
     times = _commit_times([*pool, *tasks], args.cache)
     count = llama_token_counter(args.server)
@@ -233,7 +264,8 @@ def cmd_coverage(args: argparse.Namespace) -> int:
 
 
 def cmd_check_edges(args: argparse.Namespace) -> int:
-    """Jedi's check of the name graph on --sample edges (100) each of two repos (seeded), first dev task each.
+    """Jedi's check of the name graph on --sample edges (100, seeded) of every dev repo (Ruling 64), in the checkout of
+    its first dev task.
 
     Per repo the shares of the edges that Jedi confirms (the plan's Jedi precision), contradicts or cannot resolve, the
     precision among the resolved ones, each with its counts, and the verdict of Rulings 25 and 41 (_edge_verdict);
@@ -241,9 +273,8 @@ def cmd_check_edges(args: argparse.Namespace) -> int:
     """
     wd = Workdir(args.work)
     dev = _split_tasks(wd, ("dev",))
-    repos = sorted({task.repo for task in dev})
     shares, kept = [], {}
-    for repo in sorted(random.Random(SEED).sample(repos, min(2, len(repos)))):
+    for repo in sorted({task.repo for task in dev}):
         task = min((task for task in dev if task.repo == repo), key=lambda task: task.instance_id)
         _require(wd.graph_file, [task], "Straßennetze", "liniennetz graphs")
         root = checkout(github_url(repo), task.base_commit, args.cache)
@@ -253,7 +284,7 @@ def cmd_check_edges(args: argparse.Namespace) -> int:
               f"widerspricht {_counted(check.contradicted, check.sample)}, "
               f"unaufgelöst {_counted(check.unresolved, check.sample)}; "
               f"Präzision unter aufgelösten Stellen {_counted(check.confirmed, check.resolved)}")
-        kept[repo], verdict = _edge_verdict(check)
+        kept[repo], verdict = _edge_verdict(check, task.instance_id)
         print(f"  {verdict}")
         shares.append(check.precision)
     if shares:
@@ -280,8 +311,17 @@ def cmd_probe_tools(args: argparse.Namespace) -> int:
 
 
 def cmd_check_determinism(args: argparse.Namespace) -> int:
-    """K0 twice on the first n dev tasks (in turns over the repos), in separate folders, and their agreement."""
+    """K0 twice on the first n dev tasks (in turns over the repos), in separate folders, and their agreement.
+
+    Pass b takes the tasks in reverse order, so that each follows other tasks than in pass a (rig-10); a line per run
+    goes to stderr (Ruling 58). Like run, it holds the lock of the runs folder (_runs_locked, Ruling 69).
+    """
     wd = Workdir(args.work)
+    with _runs_locked(wd):
+        return _check_determinism(args, wd)
+
+
+def _check_determinism(args: argparse.Namespace, wd: Workdir) -> int:
     tasks = round_robin(_split_tasks(wd, ("dev",)))[: args.n]
     _require_inputs(wd, {"K0": tasks})
     check_health(args.server)
@@ -289,25 +329,33 @@ def cmd_check_determinism(args: argparse.Namespace) -> int:
     llm = make_client(args.server, _protocol(args), _effort(_effort_name(args)))
     recorded = _run_settings(args.server, _protocol(args), _effort_name(args), count)
     ctx = {task.instance_id: load_context(wd, args.cache, task, ()) for task in tasks}
-    folders = [wd.root / "runs" / "determinism" / name for name in ("a", "b")]
+    passes = {name: wd.root / "runs" / "determinism" / name for name in ("a", "b")}
     if args.force:
-        for folder in folders:
+        for folder in passes.values():
             shutil.rmtree(folder, ignore_errors=True)
     marker = partial(engine_marker, args.server)
-    first, second = (run_condition("K0", tasks, ctx, llm, folder, count, marker=marker, settings=recorded)
-                     for folder in folders)
-    print(f"Übereinstimmung von K0 auf {len(tasks)} Dev-Aufgaben: {agreement(first, second):.2f}")
+    records: dict[str, list[dict]] = {name: [] for name in passes}
+    for name, folder in passes.items():
+        ordered = tasks if name == "a" else tasks[::-1]
+        for done, task in enumerate(ordered, start=1):
+            records[name] += run_condition("K0", [task], ctx, llm, folder, count, marker=marker, settings=recorded)
+            _say(f"check-determinism {name}: {done}/{len(ordered)} ({task.instance_id} {records[name][-1]['status']})")
+    print(f"Übereinstimmung von K0 auf {len(tasks)} Dev-Aufgaben: {agreement(records['a'], records['b']):.2f}")
     return 0
 
 
 def cmd_freeze(args: argparse.Namespace) -> int:
-    """Preregistration with the hashes and settings that the test runs must keep, the maps of test and the reserves
-    included (Ruling 40)."""
+    """Preregistration with the hashes and settings that the test runs must keep, the maps (Ruling 40) and the answer
+    key (fix functions, graphs and labels, with the graphs' resolver; Ruling 63) of test and the reserves included,
+    and the version of ripgrep, without which it refuses (Ruling 70)."""
     wd = Workdir(args.work)
     path = wd.preregistration_file
     if path.exists() and not args.force:
         raise Refused(f"Vorregistrierung liegt schon vor ({path}); --force schreibt sie neu.")
     _require_template()
+    if (ripgrep := _ripgrep_version()) is None:
+        raise Refused("Freeze verweigert: ripgrep (rg) ist nicht installiert; die Suche der Läufe braucht es (Runbook "
+                      "Abschnitt 1).")
     top = _git_top()
     _require_clean(top, ignore=path)
     for given in [*args.gguf, *args.attach, *([args.engine_config] if args.engine_config else [])]:
@@ -324,7 +372,9 @@ def cmd_freeze(args: argparse.Namespace) -> int:
             "model_sha256": named_sha256(args.gguf), "server_version": str(props.get("build_info") or "unbekannt"),
             "server_cmd": args.server_cmd, "tool_protocol": _protocol(args), "reasoning_effort": _effort_name(args),
             "token_counter": f"server {count.endpoint}", "primary": args.primary, "workers": str(args.workers),
-            "swe_gym_revision": SWE_GYM_REVISION, **_maps_entries(wd)}
+            "swe_gym_revision": SWE_GYM_REVISION, "engine_error_outages": str(ENGINE_ERROR_OUTAGES),
+            "ripgrep_version": ripgrep,
+            **_maps_entries(wd), **_answer_key_entries(wd)}
     if props.get("model_path"):
         meta["server_model_path"] = str(props["model_path"])
     if args.engine_config:
@@ -346,9 +396,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     deletes the logs of the chosen tasks and conditions first (after a change that neither shows, such as one of the
     harness). On test and the reserves a finished run is never repeated:
     run refuses --force, logs of another prompt, and logs of an earlier freeze (_require_own_runs); after a new freeze
-    all runs start over in a fresh folder. There run also refuses maps other than the frozen ones (Ruling 40).
+    all runs start over in a fresh folder. There run also refuses maps (Ruling 40), fix functions, graphs or labels
+    (Ruling 63), ripgrep and a serving engine (Ruling 70) other than the frozen ones. A task that took the engine down
+    engine_error_outages times under a condition is logged as engine_error, a miss (Ruling 68). One run at a time per
+    work directory: run holds the lock of the runs folder (_runs_locked, Ruling 69).
     """
     wd = Workdir(args.work)
+    with _runs_locked(wd):
+        return _run(args, wd)
+
+
+def _run(args: argparse.Namespace, wd: Workdir) -> int:
     tasks = _split_tasks(wd, (args.split,))
     if args.force and args.split in _FROZEN_SPLITS:
         raise Refused(f"Start verweigert: --force gilt nur für dev; auf {args.split} wird kein fertiger Lauf "
@@ -364,6 +422,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     _require_inputs(wd, chosen)
     if frozen is not None:
         _require_frozen_maps(wd, frozen, args.split, conditions)
+        _require_frozen_answer_key(wd, frozen, args.split)
+        _require_frozen_ripgrep(frozen)
     logs = [wd.runs(args.split) / c / f"{task.instance_id}.jsonl" for c in conditions for task in chosen[c]]
     _prepare_logs(wd, args.split, logs, args.force)
     check_health(args.server)
@@ -371,6 +431,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     count(_COUNT_PROBE)
     if frozen is not None:
         _check_counter(frozen, count.endpoint)
+        _check_engine(frozen, server_props(args.server))
     llm = make_client(args.server, settings.tool_protocol, _effort(settings.reasoning_effort))
     recorded = _run_settings(args.server, settings.tool_protocol, settings.reasoning_effort, count)
     marker = partial(engine_marker, args.server)
@@ -387,7 +448,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             if block_tasks := [task for task in block if task.instance_id in members[condition]]:
                 records = run_condition(condition, block_tasks, ctx, llm, wd.runs(args.split), count,
                                         workers=settings.workers, marker=marker, settings=recorded,
-                                        redo_changed=frozen is None)
+                                        redo_changed=frozen is None, max_outages=settings.engine_error_outages)
                 statuses[condition].update(record["status"] for record in records)
                 done.append(f"{condition} {len(records)}")
         print(f"Block {number}/{len(blocks)}: {', '.join(done)}", flush=True)
@@ -401,12 +462,17 @@ def cmd_run(args: argparse.Namespace) -> int:
 def cmd_report(args: argparse.Namespace) -> int:
     """Report of the finished runs with the G0 verdict, to report.md and stdout.
 
-    Only logs whose run used the reported prompt (the frozen one, else the current one) count. On dev the others are
-    left out and named in the metadata (run starts them again); on test and the reserves they, and logs of an
-    earlier freeze, are refused. G0's basis counts every task of the reported splits, so each needs its labels.
+    On test and the reserves the report is guarded like run (_guard_report, Ruling 66): the repo, the split, the logs,
+    the maps and the answer key must be those of the freeze. Only logs whose run used the reported prompt (the frozen
+    one, else the current one) count. On dev the others are left out and named in the metadata (run starts them
+    again); on test and the reserves they, and logs of an earlier freeze, are refused. G0's basis counts every task
+    of the reported splits, so each needs its labels.
     """
     wd = Workdir(args.work)
     splits = [args.split, *(["reserve_a"] if args.with_reserve and args.split != "reserve_a" else [])]
+    for split in splits:
+        if split in _FROZEN_SPLITS:
+            _guard_report(wd, split)
     frozen = read_preregistration(wd.preregistration_file) if wd.preregistration_file.exists() else {}
     prompt = frozen.get("prompt_sha256") or prompt_hash()
     records: dict[str, list[dict]] = defaultdict(list)
@@ -414,8 +480,6 @@ def cmd_report(args: argparse.Namespace) -> int:
     repo_of: dict[str, str] = {}
     stale: Counter[str] = Counter()
     for split in splits:
-        if split in _FROZEN_SPLITS:
-            _require_own_runs(wd, split)
         other: list[Path] = []
         tasks = _split_tasks(wd, (split,))
         _require(wd.labels_file, tasks, "Labels", "liniennetz labels")  # G0's basis counts every task (Ruling 67)
@@ -453,10 +517,12 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--cache", type=Path, help="Repo-Cache, mit Jedis Cache unter jedi/ (Standard: cache)")
     common.add_argument("--server", help="Inferenzserver ohne /v1 (Standard: http://localhost:8080)")
     common.add_argument("--tool-protocol", choices=("native", "text"),
-                        help="Werkzeugformat; text hüllt den Client in TextToolAdapter (Standard: native)")
+                        help="Werkzeugformat; text hüllt den Client in TextToolAdapter (Standard: native; auf test "
+                             "und den Reserven aus der Vorregistrierung)")
     common.add_argument("--reasoning-effort", choices=REASONING_EFFORTS,
-                        help="Denkaufwand je Anfrage; none sendet keinen (Standard: off)")
-    common.add_argument("--jobs", type=int,
+                        help="Denkaufwand je Anfrage; none sendet keinen (Standard: off; auf test und den Reserven aus "
+                             "der Vorregistrierung)")
+    common.add_argument("--jobs", type=_positive,
                         help="Prozesse für graphs, labels und maps K1/K4/K4s (Standard: min(8, CPU-Kerne))")
     parser = argparse.ArgumentParser(prog="liniennetz", parents=[common],
                                      description="Messstand Liniennetz Phase 0 (Orakel-Test).")
@@ -476,20 +542,22 @@ def _parser() -> argparse.ArgumentParser:
     graphs = command("graphs", cmd_graphs, "Straßennetze aller Aufgaben bauen", force=True)
     graphs.add_argument("--resolver", choices=("name", "jedi"),
                         help="Auflösung der Aufrufe; ausdrücklich gesetzt baut er auch Straßennetze neu, die ein "
-                             "anderer Resolver gebaut hat (Standard: name)")
+                             "anderer Resolver gebaut hat (Standard: der Resolver der vorhandenen Straßennetze, ohne "
+                             "solche name)")
     labels = command("labels", cmd_labels, "Einstiege, Fix-Funktionen und Lösungswege bestimmen", force=True)
-    labels.add_argument("--sample", type=int, metavar="N",
+    labels.add_argument("--sample", type=_positive, metavar="N",
                         help="N zufällige Dev-Aufgaben zur Prüfung von Hand zeigen")
     maps = command("maps", cmd_maps, "Karten einer Art für Dev, Test und Reserve A bauen", force=True)
-    maps.add_argument("--kind", choices=MAP_KINDS, required=True)
+    maps.add_argument("--kind", choices=MAP_KINDS, required=True,
+                      help="Kartenart: K1 Aider, K3 LLM-Karte, K4 Orakel, K4s strenges Orakel")
     command("coverage", cmd_coverage, "Offline-Vortest: Abdeckung der Fix-Funktionen durch die Karten", force=True)
-    edges = command("check-edges", cmd_check_edges, "Jedi-Präzision der Kanten in zwei Repos")
-    edges.add_argument("--sample", type=int, default=_EDGE_SAMPLE, metavar="N",
+    edges = command("check-edges", cmd_check_edges, "Jedi-Präzision der Kanten in jedem Dev-Repo")
+    edges.add_argument("--sample", type=_positive, default=_EDGE_SAMPLE, metavar="N",
                        help=f"Kanten je Repo (Standard: {_EDGE_SAMPLE})")
     command("probe-tools", cmd_probe_tools, "Werkzeug-Probe gegen den Server, mit Tokens pro Sekunde")
     determinism = command("check-determinism", cmd_check_determinism,
                           "K0 zweimal auf Dev-Aufgaben laufen lassen und vergleichen", force=True)
-    determinism.add_argument("--n", type=int, default=30, help="Zahl der Dev-Aufgaben (Standard: 30)")
+    determinism.add_argument("--n", type=_positive, default=30, help="Zahl der Dev-Aufgaben (Standard: 30)")
     freeze = command("freeze", cmd_freeze, "Vorregistrierung schreiben, vor den Testläufen", force=True)
     freeze.add_argument("--gguf", type=Path, action="append", required=True, metavar="PFAD",
                         help="Modelldatei oder -verzeichnis, mehrfach möglich")
@@ -500,25 +568,38 @@ def _parser() -> argparse.ArgumentParser:
                         help="Startkonfiguration der Engine, etwa die Strata-JSON")
     freeze.add_argument("--attach", type=Path, action="append", default=[], metavar="PFAD",
                         help="Aufzeichnung der RIG, Datei oder Verzeichnis, mehrfach möglich")
-    freeze.add_argument("--workers", type=int, default=1, help="Worker der Testläufe (Standard: 1)")
+    freeze.add_argument("--workers", type=_positive, default=1, help="Worker der Testläufe (Standard: 1)")
     run = command("run", cmd_run, "Agentenläufe einer Bedingung oder aller")
-    run.add_argument("--split", choices=_SPLITS, required=True)
-    run.add_argument("--condition", choices=(*CONDITIONS, "all"), required=True)
-    run.add_argument("--limit", type=int, metavar="N", help="nur die ersten N Aufgaben, reihum über die Repos")
-    run.add_argument("--workers", type=int,
+    run.add_argument("--split", choices=_SPLITS, required=True,
+                     help="Split der Aufgaben: dev für den Piloten, test und die Reserven erst nach dem Freeze")
+    run.add_argument("--condition", choices=(*CONDITIONS, "all"), required=True,
+                     help="Bedingung: K0 ohne Karte, K1 Aider, K3 LLM-Karte, K4 Orakel, K4s strenges Orakel; all alle")
+    run.add_argument("--limit", type=_positive, metavar="N", help="nur die ersten N Aufgaben, reihum über die Repos")
+    run.add_argument("--workers", type=_positive,
                      help="parallele Läufe (Standard: 1; auf test und den Reserven aus der Vorregistrierung)")
     run.add_argument("--force", action="store_true",
                      help="nur dev: Protokolle der gewählten Aufgaben und Bedingungen löschen und neu laufen lassen, "
                           "etwa nach Änderungen an Harness oder Kartenformat (einen geänderten Prompt erkennt run "
                           "selbst); nach einem Abbruch ohne --force fortsetzen")
     report = command("report", cmd_report, "Bericht mit G0-Urteil nach report.md")
-    report.add_argument("--split", choices=_SPLITS, required=True)
+    report.add_argument("--split", choices=_SPLITS, required=True, help="auszuwertender Split")
     report.add_argument("--with-reserve", action="store_true", help="Test und Reserve A gemeinsam auswerten")
     return parser
 
 
 def _names(text: str) -> list[str]:
     return [name.strip() for name in text.split(",") if name.strip()]
+
+
+def _positive(text: str) -> int:
+    """argparse type of the numeric options: a whole number of at least 1 (quality-6)."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"keine ganze Zahl: {text!r}") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"muss mindestens 1 sein, nicht {value}")
+    return value
 
 
 def _sizes(text: str) -> dict[str, int]:
@@ -551,13 +632,14 @@ class _Settings:
     tool_protocol: str
     reasoning_effort: str  # as on the command line: off, low, high, xhigh or none
     workers: int
+    engine_error_outages: int  # Ruling 68
 
 
 def _settings(args: argparse.Namespace, frozen: dict[str, str] | None) -> _Settings:
     if frozen is None:
-        return _Settings(_protocol(args), _effort_name(args), args.workers or 1)
+        return _Settings(_protocol(args), _effort_name(args), args.workers or 1, ENGINE_ERROR_OUTAGES)
     return _Settings(_frozen(frozen, "tool_protocol"), _frozen(frozen, "reasoning_effort"),
-                     int(_frozen(frozen, "workers")))
+                     int(_frozen(frozen, "workers")), int(_frozen(frozen, "engine_error_outages")))
 
 
 def _run_settings(server: str, tool_protocol: str, reasoning_effort: str, count: ServerTokenCounter) -> dict[str, Any]:
@@ -575,9 +657,35 @@ def _guard(args: argparse.Namespace, wd: Workdir, split: str) -> dict[str, str]:
 
     Checked: the split file's SHA-256, options given against their frozen values, uncommitted changes, and files
     changed since the frozen commit outside the work directory; a change in the repo is refused with the way back,
-    not with a commit or a new freeze, which would start the finished runs over (_require_untouched). The maps are
-    checked once the inputs are there (_require_frozen_maps), the token counter once the server is up.
+    not with a commit or a new freeze, which would start the finished runs over (_require_untouched). The maps, the
+    answer key and ripgrep are checked once the inputs are there (_require_frozen_maps, _require_frozen_answer_key,
+    _require_frozen_ripgrep), the token counter and the engine once the server is up (_check_counter, _check_engine).
     """
+    frozen = _frozen_split(wd, split)
+    given = {"tool_protocol": args.tool_protocol, "reasoning_effort": args.reasoning_effort,
+             "workers": None if args.workers is None else str(args.workers)}
+    if conflicts := [f"--{key.replace('_', '-')} {value} widerspricht dem eingefrorenen Wert {_frozen(frozen, key)}"
+                     for key, value in given.items() if value is not None and value != _frozen(frozen, key)]:
+        raise Refused(f"Start verweigert: {'; '.join(conflicts)}.")
+    _require_frozen_repo(wd, frozen)
+    return frozen
+
+
+def _guard_report(wd: Workdir, split: str) -> dict[str, str]:
+    """Entries of the preregistration; Refused unless the report on the frozen split may use the runs there (Ruling
+    66): the checks of _guard but the options, then those of the logs (_require_own_runs), the maps of the conditions
+    that have logs (Ruling 40) and the answer key (Ruling 63)."""
+    frozen = _frozen_split(wd, split)
+    _require_frozen_repo(wd, frozen)
+    _require_own_runs(wd, split)
+    present = [c for c in CONDITIONS if any((wd.runs(split) / c).glob("*.jsonl"))]
+    _require_frozen_maps(wd, frozen, split, present)
+    _require_frozen_answer_key(wd, frozen, split)
+    return frozen
+
+
+def _frozen_split(wd: Workdir, split: str) -> dict[str, str]:
+    """Entries of the preregistration; Refused if it is missing or the split file's SHA-256 differs from the freeze."""
     if not wd.preregistration_file.exists():
         raise Refused(f"Keine Vorregistrierung ({wd.preregistration_file}): {split} läuft erst nach "
                       f"`liniennetz freeze`.")
@@ -585,15 +693,15 @@ def _guard(args: argparse.Namespace, wd: Workdir, split: str) -> dict[str, str]:
     digest, expected = sha256_file(wd.tasks_file(split)), _frozen(frozen, f"{split}_sha256")
     if digest != expected:
         raise Refused(f"SHA-256 von {wd.tasks_file(split).name} ist {digest}, eingefroren ist {expected}.")
-    given = {"tool_protocol": args.tool_protocol, "reasoning_effort": args.reasoning_effort,
-             "workers": None if args.workers is None else str(args.workers)}
-    if conflicts := [f"--{key.replace('_', '-')} {value} widerspricht dem eingefrorenen Wert {_frozen(frozen, key)}"
-                     for key, value in given.items() if value is not None and value != _frozen(frozen, key)]:
-        raise Refused(f"Start verweigert: {'; '.join(conflicts)}.")
+    return frozen
+
+
+def _require_frozen_repo(wd: Workdir, frozen: dict[str, str]) -> None:
+    """Refused if the repo has changed since the freeze: uncommitted changes, or files changed since the frozen
+    commit outside the work directory (_require_untouched, _require_unchanged)."""
     top = _git_top()
     _require_untouched(top, wd.preregistration_file)
     _require_unchanged(top, _frozen(frozen, "git_commit"), wd.root)
-    return frozen
 
 
 def _maps_entries(wd: Workdir) -> dict[str, str]:
@@ -604,6 +712,32 @@ def _maps_entries(wd: Workdir) -> dict[str, str]:
 
 def _maps_key(split: str, kind: str) -> str:
     return f"{split}_maps_{kind}_sha256"
+
+
+_ANSWER_KEY = {"fixes": "Fix-Funktionen", "graphs": "Straßennetze", "labels": "Labels"}  # part -> German name
+
+
+def _answer_key_entries(wd: Workdir) -> dict[str, str]:
+    """Preregistration entries with the SHA-256 of the fix functions, graphs and labels of each frozen split and the
+    resolver of their graphs (Ruling 63)."""
+    entries = {f"{split}_{part}_sha256": digest for split in _FROZEN_SPLITS
+               for part, digest in answer_key_sha256(wd, split).items()}
+    resolvers = {graph_resolver(path) or "unbekannt" for split in _FROZEN_SPLITS for task in wd.tasks(split)
+                 if (path := wd.graph_file(task.instance_id)).exists()}
+    return {**entries, "graph_resolver": ", ".join(sorted(resolvers)) or "keine"}
+
+
+def _require_frozen_answer_key(wd: Workdir, frozen: dict[str, str], split: str) -> None:
+    """Refused unless fix functions, graphs and labels of split are those the freeze hashed (Ruling 63)."""
+    once = "Fix-Funktionen, Straßennetze und Labels werden vor dem Freeze gebaut und danach nie neu"
+    for part, digest in answer_key_sha256(wd, split).items():
+        what = f"Die {_ANSWER_KEY[part]} von {split}"
+        if (expected := frozen.get(f"{split}_{part}_sha256")) is None:
+            raise Refused(f"Start verweigert: Die Vorregistrierung hat keinen SHA-256 der {_ANSWER_KEY[part]} von "
+                          f"{split}. {once}; ein neuer Freeze startet alle Läufe von vorn.")
+        if digest != expected:
+            raise Refused(f"Start verweigert: {what} weichen vom Freeze ab (SHA-256 {digest}, eingefroren {expected}). "
+                          f"{once}: die eingefrorenen zurückholen; ein neuer Freeze startet alle Läufe von vorn.")
 
 
 def _require_frozen_maps(wd: Workdir, frozen: dict[str, str], split: str, conditions: Sequence[str]) -> None:
@@ -634,9 +768,31 @@ def _prepare_logs(wd: Workdir, split: str, logs: list[Path], force: bool) -> Non
         removed = [log for log in logs if log.exists()]
         for log in removed:
             log.unlink()
+        forget_outages(folder, logs)  # an engine_error task runs again too (Ruling 68)
         print(f"--force: {len(removed)} Protokolle gelöscht, diese Läufe starten neu.", flush=True)
     elif stale := stale_logs(logs, prompt):  # run_condition deletes them
         print(f"{len(stale)} fertige Läufe entstanden mit einem anderen Prompt und starten neu.", flush=True)
+
+
+@contextmanager
+def _runs_locked(wd: Workdir) -> Iterator[None]:
+    """Holds an exclusive lock on <work>/runs/.lock, with this process's PID in it; Refused, naming the holder's PID,
+    while another process holds it (Ruling 69). The lock ends with the process, also when it is killed."""
+    path = wd.root / "runs" / ".lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+", encoding="utf-8") as f:
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            f.seek(0)
+            holder = f.read().strip() or "unbekannt"
+            raise Refused(f"Start verweigert: Ein anderer Prozess (PID {holder}) läuft schon auf {path.parent} (Sperre "
+                          f"{path}). Zwei zugleich ließen jede Aufgabe doppelt laufen und mischten die Protokolle: "
+                          f"warten, bis er endet, oder ihn beenden.") from None
+        f.truncate(0)
+        f.write(f"{os.getpid()}\n")
+        f.flush()
+        yield
 
 
 def _require_own_runs(wd: Workdir, split: str) -> None:
@@ -720,6 +876,34 @@ def _check_counter(frozen: dict[str, str], endpoint: str | None) -> None:
         raise Refused(f"Start verweigert: Der Tokenzähler nutzt {endpoint}, eingefroren ist {expected}.")
 
 
+def _check_engine(frozen: dict[str, str], props: dict[str, Any]) -> None:
+    """Refused unless the server's /props names the frozen model path and build info, where the freeze had them
+    (Ruling 70)."""
+    if (expected := frozen.get("server_model_path")) and (path := str(props.get("model_path") or "")) != expected:
+        raise Refused(f"Start verweigert: Der Server lädt {path or 'kein model_path in /props'} (/props model_path), "
+                      f"eingefroren ist {expected}.")
+    expected = frozen.get("server_version", "unbekannt")
+    if expected != "unbekannt" and (build := str(props.get("build_info") or "unbekannt")) != expected:
+        raise Refused(f"Start verweigert: Der Server meldet build_info {build}, eingefroren ist {expected}.")
+
+
+def _ripgrep_version() -> str | None:
+    """The first line of `rg --version`, such as "ripgrep 14.1.1"; None without rg."""
+    if (rg := shutil.which("rg")) is None:
+        return None
+    result = subprocess.run([rg, "--version"], capture_output=True, text=True)
+    return result.stdout.splitlines()[0].strip() if result.returncode == 0 and result.stdout.strip() else None
+
+
+def _require_frozen_ripgrep(frozen: dict[str, str]) -> None:
+    """Refused without rg or with another version than the frozen one (Ruling 70)."""
+    expected = _frozen(frozen, "ripgrep_version")
+    if (version := _ripgrep_version()) is None:
+        raise Refused(f"Start verweigert: ripgrep (rg) ist nicht installiert; eingefroren ist {expected}.")
+    if version != expected:
+        raise Refused(f"Start verweigert: ripgrep ist {version}, eingefroren ist {expected}.")
+
+
 def _git_top() -> Path:
     result = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
     if result.returncode != 0:
@@ -742,13 +926,16 @@ def _require_untouched(top: Path, preregistration: Path) -> None:
 
     The message names the way back instead of a commit (_AFTER_FREEZE). Only a preregistration that freeze wrote and
     that is not committed yet is to be committed, as freeze says: set aside, it would take the freeze back, after a
-    harness fix even unnoticed, since the runs would go on under the old freeze.
+    harness fix even unnoticed, since the runs would go on under the old freeze. If an earlier freeze is committed,
+    the message also names how to take an unwanted new freeze back (Ruling 55).
     """
     if not (changes := _uncommitted(top)):
         return
     if {change[3:] for change in changes} == {_inside(preregistration, top)}:
+        back = ("" if changes[0].startswith("??")
+                else f"; kein neuer Freeze gewollt: `git checkout -- {preregistration}`")
         raise Refused(f"Start verweigert: Die Vorregistrierung {preregistration} ist nicht committet. Wie `liniennetz "
-                      f"freeze` sagt: `{_commit_preregistration(preregistration)}`, dann neu starten.")
+                      f"freeze` sagt: `{_commit_preregistration(preregistration)}`, dann neu starten{back}.")
     raise Refused(f"Start verweigert: Uncommittete Änderungen ({len(changes)}, etwa {changes[0].strip()}). "
                   f"{_AFTER_FREEZE}")
 
@@ -876,13 +1063,15 @@ def _print_map_summary(wd: Workdir, tasks: list[Task]) -> None:
 
 
 def _drop_maps(wd: Workdir, kind: str, tasks: list[Task]) -> None:
-    """maps --force: deletes the saved maps of kind of tasks, for K3 also the summaries and selections they come from.
+    """maps --force: deletes the saved maps of kind of tasks, for K3 also the summaries (saved parts included) and
+    selections they come from.
 
     Overwritten one by one instead, the maps that a forced build had not reached when it stopped would be kept by a
     new start without --force, and K3 would build the others again from the old summaries and selections.
     """
     maps = [path for task in tasks if (path := wd.map_file(kind, task.instance_id)).exists()]
     sources = [] if kind != "K3" else [*{wd.summaries_file(task.repo) for task in tasks},
+                                       *{wd.summary_parts_file(task.repo) for task in tasks},
                                        *{wd.selection_file(task.repo, task.base_commit) for task in tasks}]
     for path in [*maps, *sources]:
         path.unlink(missing_ok=True)
@@ -890,17 +1079,27 @@ def _drop_maps(wd: Workdir, kind: str, tasks: list[Task]) -> None:
     print(f"--force: {what} gelöscht, sie werden neu gebaut; nach einem Abbruch ohne --force fortsetzen.", flush=True)
 
 
-def _edge_verdict(check: EdgeCheck) -> tuple[bool, str]:
+def _drop_labels(wd: Workdir, tasks: list[Task]) -> None:
+    """labels --force: deletes the labels and pool labels of tasks, as _drop_maps does for maps (Ruling 63)."""
+    labels = [path for task in tasks if (path := wd.labels_file(task.instance_id)).exists()]
+    for task in tasks:
+        wd.labels_file(task.instance_id).unlink(missing_ok=True)
+        wd.pool_labels_file(task.instance_id).unlink(missing_ok=True)
+    print(f"--force: {len(labels)} Labels samt Pool-Labels gelöscht, sie werden neu gebaut; nach einem Abbruch ohne "
+          f"--force fortsetzen.", flush=True)
+
+
+def _edge_verdict(check: EdgeCheck, task: str) -> tuple[bool, str]:
     """Whether the name graph stays in a repo, and the verdict line (Rulings 25 and 41).
 
     It stays if Jedi confirms enough of its edges, or, given at least _MIN_RESOLVED_EDGES resolved edges, enough of
     those (then both numbers go into the memo). With fewer, the evidence is too thin: a larger sample or the timed
-    Jedi build decides; else the Jedi build is timed first. Each share comes with its counts, so a share that rounds
-    to the target is not read as reaching it.
+    Jedi build decides; else the Jedi build of the checkout of task, the checked one, is timed first (Ruling 58). Each
+    share comes with its counts, so a share that rounds to the target is not read as reaching it.
     """
     target = _MIN_JEDI_PRECISION
     confirmed, among = _counted(check.confirmed, check.sample), _counted(check.confirmed, check.resolved)
-    timing = "`liniennetz graphs --resolver jedi` zuerst an einem Checkout zeitlich messen, dann entscheiden."
+    timing = f"`python -m liniennetz.rig.checks time-jedi {task}` zuerst zeitlich messen, dann entscheiden."
     if check.precision >= target:
         return True, f"Namensgraph behalten: Jedi bestätigt {confirmed} ≥ {target:.2f}."
     if check.resolved < _MIN_RESOLVED_EDGES:
@@ -1014,9 +1213,34 @@ def _each(fn: Callable[..., Any], calls: list[tuple], jobs: int, label: str, cac
         pool.shutdown(wait=True, cancel_futures=True)
 
 
+def _say(line: str) -> None:
+    """A progress line to stderr, at once."""
+    print(line, file=sys.stderr, flush=True)
+
+
 def _progress(label: str, done: int, total: int) -> None:
     if done == total or done % max(1, total // 20) == 0:
         print(f"{label}: {done}/{total}", file=sys.stderr, flush=True)
+
+
+def _graph_resolvers(wd: Workdir, tasks: list[Task]) -> dict[str, str | None]:
+    """The resolver of each saved graph of tasks: as its file names it (Ruling 65), for an older file as its last
+    build stats name it; None if neither does."""
+    stats = {s["instance_id"]: s["resolver"] for s in _graph_stats(wd, tasks)}
+    return {task.instance_id: graph_resolver(path) or stats.get(task.instance_id)
+            for task in tasks if (path := wd.graph_file(task.instance_id)).exists()}
+
+
+def _resolver_of(built_with: dict[str, str | None]) -> str:
+    """The one resolver of the saved graphs, name without any; Refused if they come from different resolvers."""
+    used = Counter(resolver or "unbekannt" for resolver in built_with.values())
+    if len(used) > 1:
+        mix = ", ".join(f"{resolver} {n}" for resolver, n in sorted(used.items()))
+        raise Refused(f"Die Straßennetze stammen von verschiedenen Resolvern ({mix}). Mit `liniennetz graphs "
+                      f"--resolver jedi` oder `--resolver name` alle mit einem Resolver bauen, danach `liniennetz "
+                      f"labels` und die Karten mit --force.")
+    only = next(iter(used), "unbekannt")
+    return "name" if only == "unbekannt" else only
 
 
 def _graph_stats(wd: Workdir, tasks: list[Task]) -> list[dict]:
@@ -1048,16 +1272,20 @@ def _g0(records: dict[str, list[dict]], hard: dict[str, bool], primary: str,
 
 def _report_meta(wd: Workdir, splits: list[str], frozen: dict[str, str], prompt: str, records: dict[str, list[dict]],
                  basis: G0Basis, stale: Counter[str]) -> dict[str, str]:
-    """Metadata of the report: the preregistration (without one, the current commit), prompt (the hash of the prompt
-    that the evaluated runs used), the split hashes, the G0 basis, the sources of the K1 maps and the logs of
-    another prompt that were left out."""
-    meta = dict(frozen) or {"git_commit": _current_commit()}
+    """Metadata of the report: the preregistration and the commit the report ran on (report_git_commit; without a
+    preregistration, git_commit), prompt (the hash of the prompt that the evaluated runs used), the split hashes of
+    the files, the G0 basis, the sources of the K1 maps and the logs of another prompt that were left out."""
+    meta = {**frozen, "report_git_commit": _current_commit()} if frozen else {"git_commit": _current_commit()}
     meta["prompt_sha256"] = prompt
     if stale:
         meta["stale_logs"] = (", ".join(f"{c} {n}" for c, n in sorted(stale.items()))
                               + " (anderer Prompt, nicht ausgewertet; `liniennetz run` startet sie neu)")
+    limit = frozen.get("engine_error_outages", str(ENGINE_ERROR_OUTAGES))
+    if engine_errors := Counter(c for c, runs in records.items() for run in runs if run["status"] == ENGINE_ERROR):
+        meta["engine_errors"] = (", ".join(f"{c} {n}" for c, n in sorted(engine_errors.items()))
+                                 + f" (Aufgabe brachte die Engine {limit}-mal zu Fall; als Fehltreffer gezählt)")
     for split in splits:
-        meta.setdefault(f"{split}_sha256", sha256_file(wd.tasks_file(split)))
+        meta[f"{split}_sha256"] = sha256_file(wd.tasks_file(split))
     meta |= {"splits": "+".join(splits), "g0_basis": f"{basis.tasks} gemeinsame Aufgaben von K1, K3 und K4"
                                                      + (", nur schwere Fälle" if basis.hard_only else "")}
     k1_maps = [wd.map_file("K1", record["instance_id"]) for record in records.get("K1", ())]

@@ -95,7 +95,8 @@ def test_vram_line(line, level):
 def test_unloaded_engine_exits_2(strata, tmp_path):
     strata.loaded = False
     code, checks = ready.run_checks(url(strata), timeout=0, **logs(tmp_path))
-    assert code == 2 and "POST" in checks[0].detail
+    assert code == 2 and checks[0].detail.endswith(  # rig-6: Strata answers 415 to a /load without a JSON body
+        f"Strata: curl -s -X POST -H 'Content-Type: application/json' -d '{{}}' {url(strata)}/load")
 
 
 class FixedClient:
@@ -202,3 +203,18 @@ def test_main_reads_the_env_file(strata, tmp_path, capsys):
                    f"SERVER_OFFSET=0\nPORT={strata.server_port}\n", encoding="utf-8")
     assert ready.main(["--env", str(env), "--timeout", "0", "--strict"]) == 0
     assert capsys.readouterr().out.strip().endswith("BEREIT")
+
+
+def test_the_canary_reference_goes_into_the_record_so_that_the_freeze_hashes_it(strata, tmp_path):
+    # Ruling 70: the record directory is what freeze --attach hashes.
+    ref, record = tmp_path / "canary.json", tmp_path / "record"
+    same = lambda server, effort: FixedClient("Python sucht zuerst den Namen.")  # noqa: E731
+    code, _ = ready.run_checks(url(strata), timeout=0, canary=ref, write_canary=True, client_factory=same,
+                               **logs(tmp_path))
+    assert code == 0
+    code, _ = ready.run_checks(url(strata), timeout=0, record=record, canary=ref, client_factory=same,
+                               **logs(tmp_path))
+    assert code == 0 and (record / "canary.json").read_text() == ref.read_text()
+    code, _ = ready.run_checks(url(strata), timeout=0, record=tmp_path / "ohne", canary=tmp_path / "fehlt.json",
+                               client_factory=same, **logs(tmp_path))
+    assert code == 1 and not (tmp_path / "ohne" / "canary.json").exists()

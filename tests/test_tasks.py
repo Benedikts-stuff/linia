@@ -23,6 +23,13 @@ def test_tasks_roundtrip(tmp_path):
     save_tasks_jsonl(tasks, path)
     assert load_tasks_jsonl(path) == tasks
 
+def test_task_lists_are_ascii_escaped_with_lf_line_ends(tmp_path):
+    # quality-12: SHA256SUMS and the freeze hash the split files; SWE-Gym issues hold non-ASCII text and CR/LF.
+    path = tmp_path / "t.jsonl"
+    save_tasks_jsonl([Task("i", "o/r", "c", "Ä\r\nb", "")], path)
+    assert path.read_bytes() == (b'{"instance_id": "i", "repo": "o/r", "base_commit": "c", '
+                                 b'"problem_statement": "\\u00c4\\r\\nb", "patch": ""}\n')
+
 def test_truncate_to_tokens_keeps_whole_lines():
     assert truncate_to_tokens("a b\nc d\ne f", 4, words) == "a b\nc d"
 

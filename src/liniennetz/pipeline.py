@@ -13,9 +13,11 @@ import json
 import os
 import re
 import subprocess
+import threading
 import time
 import urllib.error
 import urllib.request
+from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
@@ -38,7 +40,7 @@ from liniennetz.harness.tools import Toolbox
 from liniennetz.labels.gold import fix_functions, touched_files
 from liniennetz.labels.routes import TaskLabels, label_task
 from liniennetz.maps.aider_map import pagerank_scores, ranking_scores, run_aider_ranking
-from liniennetz.maps.llm_map import LLMMapStats, llm_scores, summarize_files
+from liniennetz.maps.llm_map import LLMMapStats, llm_scores, summarize_files, summary_paths
 from liniennetz.maps.model import StationMap, build_map
 from liniennetz.maps.oracle import covered_by, fix_balls, oracle_scores
 from liniennetz.maps.project import bucket_commits, survival
@@ -51,10 +53,13 @@ _PROBE_REQUEST = "Suche nach dem Text compute_total mit dem Werkzeug suche."
 _PROBE_TOOL = "suche"
 _HTTP_TIMEOUT = 10.0  # seconds for /health and /props
 _ENTRY = re.compile(r"- (\w+): (.*)")
+_RESOLVER_HEAD = re.compile(r'\{"resolver": (?:null|"(\w+)")')  # how CodeGraph.to_json begins
 _AIDER_RANKING = "RepoMap.get_ranked_tags"  # K1 from aider's own ranking (Ruling 23)
 _PAGERANK = "pagerank_scores"  # PageRank on the Straßennetz, for a task without aider's ranking (Ruling 32)
 _CODE_ROOT = Path(__file__).resolve().parent  # inside the liniennetz checkout
 _CODE_PATHS = (":(top)src", ":(top)pyproject.toml", ":(top)uv.lock")  # the measurement code, as git pathspecs
+OUTAGES = "outages.jsonl"  # in a run folder, next to the condition folders: one record per outage (Ruling 68)
+ENGINE_ERROR = "engine_error"
 
 
 @dataclass(frozen=True)
@@ -90,7 +95,7 @@ def evaluate_run(result: RunResult, labels: TaskLabels, root: Path, graph: CodeG
 def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext], llm: LLMClient, outdir: Path,
                   count: TokenCounter, limit: int | None = None, workers: int = 1,
                   marker: Callable[[], str | None] | None = None, settings: Mapping[str, Any] | None = None,
-                  redo_changed: bool = True) -> list[dict]:
+                  redo_changed: bool = True, max_outages: int | None = None) -> list[dict]:
     """Evaluated records of condition on the first limit tasks (all without limit), in the order of tasks.
 
     Logs go to outdir/<condition>/<instance_id>.jsonl. The start event of a run names the liniennetz code it ran with
@@ -102,13 +107,17 @@ def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext]
     new run. A setting that is None (unknown, such as the model path after a failed GET /props) in the current
     settings or in the log's start event is no change; a log whose start event lacks the setting still differs.
     Without redo_changed (test and the reserves, where a finished run is never repeated and the freeze keeps maps and
-    settings) only the prompt counts. ServerDown deletes the log of its task and passes on; with workers > 1
-    (threads) the tasks not yet started are cancelled. With marker, marker() is read before and after each run: two
-    values that are not None and differ mean that the engine restarted during the task, which counts as ServerDown.
+    settings) only the prompt counts. ServerDown deletes the log of its task, is recorded in outdir/OUTAGES and
+    passes on, naming the task, the condition and the how-manieth outage of the two it is; with workers > 1 (threads)
+    the tasks not yet started are cancelled. With max_outages, a task that has had that many outages under condition
+    gets a log with status engine_error instead of a run, which counts as a miss (Ruling 68). With marker, marker() is
+    read before and after each run: two values that are not None and differ mean that the engine restarted during the
+    task, which counts as ServerDown.
     """
     folder = outdir / condition
     chosen = tasks if limit is None else tasks[:limit]
     prompt, meta = prompt_hash(), {**code_version(), **(settings or {})}
+    outages = _Outages(outdir / OUTAGES, max_outages)
     for task in chosen:
         log = folder / f"{task.instance_id}.jsonl"
         wanted: dict[str, Any] = {"prompt_sha256": prompt}
@@ -120,7 +129,7 @@ def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext]
 
     def one(task: Task) -> dict:
         return _run_one(condition, task, ctx[task.instance_id], llm, folder / f"{task.instance_id}.jsonl", count,
-                        marker, meta)
+                        marker, meta, outages)
 
     if workers <= 1:
         return [one(task) for task in chosen]
@@ -149,11 +158,46 @@ def _map_of(condition: str, context: TaskContext) -> StationMap | None:
     return None if condition == _MAPLESS else context.maps[condition]
 
 
+class _Outages:
+    """The outages per task and condition that path records (Ruling 68); limit is max_outages of run_condition."""
+
+    def __init__(self, path: Path, limit: int | None) -> None:
+        self._path, self._limit, self._lock = path, limit, threading.Lock()
+        records = read_jsonl(path) if path.exists() else []
+        self._counts = Counter((record["instance_id"], record["condition"]) for record in records)
+
+    def count(self, iid: str, condition: str) -> int:
+        return self._counts[iid, condition]
+
+    def exhausted(self, iid: str, condition: str) -> bool:
+        return self._limit is not None and self.count(iid, condition) >= self._limit
+
+    def record(self, iid: str, condition: str, error: ServerDown) -> int:
+        """Appends the outage of task iid under condition; returns how many it has had now."""
+        with self._lock:
+            append_jsonl(self._path, {"instance_id": iid, "condition": condition, "error": str(error)})
+            self._counts[iid, condition] += 1
+            return self._counts[iid, condition]
+
+
+def forget_outages(outdir: Path, logs: Collection[Path]) -> None:
+    """Deletes the outages recorded in outdir/OUTAGES for the task and condition of each of logs."""
+    path = outdir / OUTAGES
+    if path.exists():
+        pairs = {(log.stem, log.parent.name) for log in logs}
+        write_jsonl(path, [record for record in read_jsonl(path)
+                           if (record["instance_id"], record["condition"]) not in pairs])
+
+
 def _run_one(condition: str, task: Task, context: TaskContext, llm: LLMClient, log: Path, count: TokenCounter,
-             marker: Callable[[], str | None] | None, meta: dict[str, Any]) -> dict:
+             marker: Callable[[], str | None] | None, meta: dict[str, Any], outages: _Outages) -> dict:
     m = _map_of(condition, context)
+    iid = task.instance_id
     if RunLogger.finished(log):
         result = logged_result(log)
+    elif outages.exhausted(iid, condition):
+        outages_so_far = outages.count(iid, condition)
+        result = _log_engine_error(task, condition, map_sha256(m, context.graph), log, meta, outages_so_far)
     else:
         box = Toolbox(context.root, context.graph, m, None if m is None else PositionTracker(context.graph, m))
         map_text = None if m is None else m.to_text(context.graph)
@@ -163,10 +207,24 @@ def _run_one(condition: str, task: Task, context: TaskContext, llm: LLMClient, l
             after = marker() if marker else None
             if before is not None and after is not None and before != after:
                 raise ServerDown("Engine während der Aufgabe neu gestartet")
-        except ServerDown:
+        except ServerDown as error:
             log.unlink(missing_ok=True)
-            raise
+            n = outages.record(iid, condition, error)
+            raise ServerDown(f"Aufgabe {iid}, Bedingung {condition} ({n}. Ausfall): {error}") from error
     return evaluate_run(result, context.labels, context.root, context.graph, m)
+
+
+def _log_engine_error(task: Task, condition: str, map_digest: str | None, log: Path, meta: dict[str, Any],
+                      outages: int) -> RunResult:
+    """Log of a run that does not start because its task took the engine down outages times (Ruling 68): the start
+    event that run_task would write, an engine_error event and a result with status engine_error."""
+    logger = RunLogger(log)
+    logger.event("start", instance_id=task.instance_id, condition=condition, prompt_sha256=prompt_hash(),
+                 map_sha256=map_digest, **meta)
+    logger.event(ENGINE_ERROR, outages=outages)
+    result = RunResult(task.instance_id, condition, (), ENGINE_ERROR, 0, 0, 0, 0, 0.0)
+    logger.event("result", **result.to_json())
+    return result
 
 
 def code_version(root: Path = _CODE_ROOT) -> dict[str, Any]:
@@ -343,7 +401,9 @@ def check_health(server: str) -> None:
     except ValueError:
         return  # a server without a JSON health answer
     if isinstance(health, dict) and health.get("loaded") is False:
-        raise ServerDown(f"Engine nicht geladen: `curl -X POST {server}/load`")
+        # With the JSON body: without it Strata answers /load with HTTP 415 (rig-6).
+        raise ServerDown(f"Engine nicht geladen: `curl -s -X POST -H 'Content-Type: application/json' -d '{{}}' "
+                         f"{server}/load`")
 
 
 def server_props(server: str) -> dict[str, Any]:
@@ -439,6 +499,39 @@ def maps_sha256(wd: Workdir, split: str, kind: str) -> str | None:
     return sha256_listing(wd.root, files) if files else None
 
 
+def answer_key_sha256(wd: Workdir, split: str) -> dict[str, str]:
+    """SHA-256 of the answer key of the tasks of split (Ruling 63): of their fix functions in fixes.jsonl (fixes), of
+    their graph files (graphs) and of their label and pool-label files (labels), each over what there is.
+
+    The freeze records them for the frozen splits, and run and report on them compare them.
+    """
+    return {"fixes": split_fixes_sha256(wd, split), "graphs": graphs_sha256(wd, split),
+            "labels": labels_sha256(wd, split)}
+
+
+def split_fixes_sha256(wd: Workdir, split: str) -> str:
+    """fixes_sha256 of the fix functions that fixes.jsonl gives the tasks of split."""
+    fixes = wd.fixes() if wd.fixes_file.exists() else {}
+    return fixes_sha256({task.instance_id: fixes[task.instance_id] for task in wd.tasks(split)
+                         if task.instance_id in fixes})
+
+
+def graphs_sha256(wd: Workdir, split: str) -> str:
+    """sha256_listing of the graph files of the tasks of split, relative to the work directory."""
+    return sha256_listing(wd.root, _existing(wd.graph_file(task.instance_id) for task in wd.tasks(split)))
+
+
+def labels_sha256(wd: Workdir, split: str) -> str:
+    """sha256_listing of the label and pool-label files of the tasks of split, relative to the work directory."""
+    files = (path for task in wd.tasks(split)
+             for path in (wd.labels_file(task.instance_id), wd.pool_labels_file(task.instance_id)))
+    return sha256_listing(wd.root, _existing(files))
+
+
+def _existing(paths: Iterable[Path]) -> list[Path]:
+    return [path for path in paths if path.exists()]
+
+
 def named_sha256(paths: list[Path]) -> str:
     """"<name>=<sha256_path>" per path, sorted by name, joined by ", "."""
     named = sorted((path.resolve().name, sha256_path(path)) for path in paths)
@@ -504,6 +597,10 @@ class Workdir:
 
     def summaries_file(self, repo: str) -> Path:
         return self.root / "maps" / "K3" / "summaries" / f"{_slug(repo)}.json"
+
+    def summary_parts_file(self, repo: str) -> Path:
+        """The summaries of a K3 build that has not summed up all files yet, one record per file (Ruling 58)."""
+        return self.root / "maps" / "K3" / "summaries" / f"{_slug(repo)}.parts.jsonl"
 
     def selection_file(self, repo: str, commit: str) -> Path:
         return self.root / "maps" / "K3" / "selections" / f"{_slug(repo)}@{commit[:12]}.json"
@@ -573,6 +670,14 @@ def _write_text(path: Path, text: str) -> None:
 # --- builders, one task each ---------------------------------------------------------------------------------------
 
 
+def graph_resolver(path: Path) -> str | None:
+    """The resolver that the graph file at path names (Ruling 65), read from its first bytes without parsing the
+    graph; None for a file written before the graphs named their resolver."""
+    with path.open(encoding="utf-8") as f:
+        match = _RESOLVER_HEAD.match(f.read(64))
+    return match[1] if match else None
+
+
 def task_fixes(task: Task, cache: Path) -> set[str]:
     """Fix functions of task: its patch read against the touched Python files at its base commit.
 
@@ -589,9 +694,10 @@ def task_fixes(task: Task, cache: Path) -> set[str]:
 def build_task_graph(task: Task, wd: Workdir, cache: Path, resolver: str) -> None:
     """Saves the Straßennetz of task and appends its build stats to graphs/stats.jsonl.
 
-    The stats hold the seconds of build_graph, nodes, edges, skipped files, and the Python files the patch changes
-    (changed_py) and how many of them parse (parsed_py). They are written before the graph, so a saved graph always
-    has its stats.
+    The stats hold the seconds of build_graph, nodes, edges, skipped files, the call sites at which Jedi raised
+    (jedi_errors, Ruling 62), and the Python files the patch changes (changed_py) and how many of them parse
+    (parsed_py). They are written before the graph, so a saved graph always has its stats; the graph names its
+    resolver itself (Ruling 65).
     """
     root = checkout(github_url(task.repo), task.base_commit, cache)
     start = time.perf_counter()
@@ -601,7 +707,8 @@ def build_task_graph(task: Task, wd: Workdir, cache: Path, resolver: str) -> Non
     changed = [path for path in sorted(touched_files(task.patch)) if path.endswith(".py") and (root / path).is_file()]
     append_jsonl(wd.graph_stats_file, {
         "instance_id": task.instance_id, "resolver": resolver, "seconds": round(seconds, 3), "nodes": len(graph.nodes),
-        "edges": sum(map(len, graph.edges.values())), "skipped": len(skipped), "changed_py": len(changed),
+        "edges": sum(map(len, graph.edges.values())), "skipped": len(skipped), "jedi_errors": graph.jedi_errors,
+        "changed_py": len(changed),
         "parsed_py": sum(path not in skipped for path in changed)})
     write_json(wd.graph_file(task.instance_id), graph.to_json())
 
@@ -611,14 +718,35 @@ def label_target(task: Task, pool: list[Task], fixes: dict[str, list[str]], wd: 
 
     pool holds the tasks that may feed task's ideal map (those of its repo with fix functions); fixes maps their
     instance ids, task's included, to their fix functions. The pool labels are written first, so saved labels of
-    task always have their pool.
+    task always have their pool. The labels of task also hold what they were built from (Ruling 63): the SHA-256 of
+    the graph file (graph_sha256) and of fixes (fixes_sha256), which labels_current compares.
     """
-    graph = wd.graph(task.instance_id)
+    graph_file = wd.graph_file(task.instance_id)
+    graph_sha256 = sha256_file(graph_file)
+    graph = CodeGraph.from_json(read_json(graph_file))
     pool_labels = [label_task(p.instance_id, p.repo, p.problem_statement, set(fixes[p.instance_id]), graph)
                    for p in pool]
     target = label_task(task.instance_id, task.repo, task.problem_statement, set(fixes[task.instance_id]), graph)
     write_jsonl(wd.pool_labels_file(task.instance_id), [labels.to_json() for labels in pool_labels])
-    write_json(wd.labels_file(task.instance_id), target.to_json())
+    write_json(wd.labels_file(task.instance_id),
+               {**target.to_json(), "graph_sha256": graph_sha256, "fixes_sha256": fixes_sha256(fixes)})
+
+
+def labels_current(wd: Workdir, iid: str, fixes: dict[str, list[str]]) -> bool:
+    """Whether the saved labels of task iid were built from its graph file as it is now and from fixes, the fix
+    functions of the task and of its pool as fixes.jsonl gives them now (Ruling 63); False without labels."""
+    path = wd.labels_file(iid)
+    if not path.exists():
+        return False
+    saved = read_json(path)
+    return (saved.get("graph_sha256") == sha256_file(wd.graph_file(iid))
+            and saved.get("fixes_sha256") == fixes_sha256(fixes))
+
+
+def fixes_sha256(fixes: dict[str, list[str]]) -> str:
+    """SHA-256 of fix functions per instance id, independent of the order of either."""
+    canonical = json.dumps({iid: sorted(functions) for iid, functions in sorted(fixes.items())})
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def build_map_file(kind: str, task: Task, wd: Workdir, cache: Path, server: str) -> None:
@@ -666,24 +794,27 @@ def k1_scores(root: Path, graph: CodeGraph) -> tuple[dict[str, float], dict[str,
                                     "error": error}
 
 
-def build_k3_maps(tasks: list[Task], wd: Workdir, cache: Path, llm: LLMClient, count: TokenCounter) -> int:
+def build_k3_maps(tasks: list[Task], wd: Workdir, cache: Path, llm: LLMClient, count: TokenCounter,
+                  progress: Callable[[str], None] | None = None) -> int:
     """Saves the K3 maps of tasks that have none, repo by repo; returns how many it built.
 
     Per repo the model sums up the files once, at the middle commit of the base commits of the repo's tasks, and
     picks stations once per time bucket of these commits (bucket_commits), at the bucket's reference commit. A task
     gets the stations of its bucket, projected onto its graph; if less than MIN_SURVIVAL of them survive (none of an
     empty pick, Ruling 28), the model picks anew for this task from the same summaries. Summaries and picks are saved,
-    so a new start reuses them; to build anew, delete them with the maps (maps --force does).
+    each summary at once (Ruling 58), so a new start reuses them; to build anew, delete them with the maps (maps
+    --force does). progress gets a line per summed-up file and per map.
     """
+    report = progress or (lambda line: None)
+    todo = {task.instance_id for task in tasks if not wd.map_file("K3", task.instance_id).exists()}
     built = 0
-    for repo in sorted({task.repo for task in tasks}):
+    for repo in sorted({task.repo for task in tasks if task.instance_id in todo}):
         repo_tasks = sorted((task for task in tasks if task.repo == repo), key=lambda task: task.instance_id)
-        todo = [task for task in repo_tasks if not wd.map_file("K3", task.instance_id).exists()]
-        if todo:
-            builder = _K3Repo(repo, repo_tasks, wd, cache, llm, count)
-            for task in todo:
-                builder.build(task)
-            built += len(todo)
+        builder = _K3Repo(repo, repo_tasks, wd, cache, llm, count, report)
+        for task in (task for task in repo_tasks if task.instance_id in todo):
+            builder.build(task)
+            built += 1
+            report(f"maps K3: {built}/{len(todo)} ({task.instance_id})")
     return built
 
 
@@ -691,8 +822,9 @@ class _K3Repo:
     """K3 maps of the tasks of one repo; see build_k3_maps."""
 
     def __init__(self, repo: str, tasks: list[Task], wd: Workdir, cache: Path, llm: LLMClient,
-                 count: TokenCounter) -> None:
+                 count: TokenCounter, report: Callable[[str], None]) -> None:
         self._repo, self._wd, self._cache, self._llm, self._count = repo, wd, cache, llm, count
+        self._report = report
         self._url = github_url(repo)
         self._task_at = {task.base_commit: task for task in tasks}  # one task per commit, for that commit's graph
         times = {commit: commit_time(self._url, commit, cache) for commit in sorted(self._task_at)}
@@ -725,14 +857,31 @@ class _K3Repo:
             if saved is not None and saved["commit"] == self._middle:
                 self._summaries = saved["summaries"]
             else:
-                root, graph = self._tree(self._middle)
-                meter, start = Meter(self._llm), time.perf_counter()
-                summaries = summarize_files(root, graph, meter, self._count)
-                stats = LLMMapStats(time.perf_counter() - start, meter.prompt_tokens, meter.completion_tokens,
-                                    len(summaries))
-                self._save("summaries", self._middle, path, stats, {"summaries": summaries})
-                self._summaries = summaries
+                self._summaries = self._summarize(path)
         return self._summaries
+
+    def _summarize(self, path: Path) -> dict[str, str]:
+        """Summaries at the middle commit, saved to path; those of an earlier start that stopped come from the parts
+        file, and each new one goes there at once, until all are saved."""
+        root, graph = self._tree(self._middle)
+        parts = self._wd.summary_parts_file(self._repo)
+        records = read_jsonl(parts) if parts.exists() else []
+        done = {record["path"]: record["summary"] for record in records if record["commit"] == self._middle}
+        total, summed = len(summary_paths(graph)), len(done)
+
+        def keep(file: str, summary: str) -> None:
+            nonlocal summed
+            append_jsonl(parts, {"commit": self._middle, "path": file, "summary": summary})
+            summed += 1
+            self._report(f"K3 {self._repo}: Datei {summed}/{total} zusammengefasst")
+
+        meter, start = Meter(self._llm), time.perf_counter()
+        summaries = summarize_files(root, graph, meter, self._count, done=done, on_summary=keep)
+        stats = LLMMapStats(time.perf_counter() - start, meter.prompt_tokens, meter.completion_tokens,
+                            len(summaries))
+        self._save("summaries", self._middle, path, stats, {"summaries": summaries})
+        parts.unlink(missing_ok=True)
+        return summaries
 
     def _pick(self, reference: str) -> dict[str, float]:
         if reference not in self._picks:

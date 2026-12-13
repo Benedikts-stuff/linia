@@ -35,9 +35,10 @@ class RunConfig:
 class RunResult:
     """Outcome of one run.
 
-    status is ok (antworte succeeded), no_answer (step limit), budget (context full) or error (LLM_ERROR_LIMIT
-    failed calls in a row). answer holds the functions of antworte as given, empty unless ok. Tokens are summed
-    over all calls, map_calls counts the successful station calls.
+    status is ok (antworte succeeded), no_answer (step limit), budget (context full), error (LLM_ERROR_LIMIT
+    failed calls in a row) or engine_error (the task took the engine down too often to run, Ruling 68). answer
+    holds the functions of antworte as given, empty unless ok. Tokens are summed over all calls, map_calls counts
+    the successful station calls.
     """
 
     instance_id: str

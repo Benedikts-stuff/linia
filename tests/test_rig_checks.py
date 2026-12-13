@@ -83,7 +83,7 @@ def test_time_jedi_times_the_jedi_build_of_the_checkout_of_a_task(tmp_path, caps
     edges = sum(map(len, graph.edges.values()))
     assert code == 0
     assert re.fullmatch(rf"o/shop \(dev-1\): Straßennetz mit Jedi in \d+\.\d s, {len(graph.nodes)} Knoten, "
-                        rf"{edges} Kanten\n", out)
+                        rf"{edges} Kanten, 0 Jedi-Fehler \(als unaufgelöst gezählt\)\n", out)
     assert any((cache / "jedi").rglob("*.pkl"))  # Jedi's cache lies below --cache, as in the CLI (Ruling 35)
     code, _, err = check(capsys, "time-jedi", "nirgends-1", "--work", str(wd.root), "--cache", str(cache))
     assert code == 1 and "nirgends-1" in err
@@ -92,9 +92,13 @@ def test_time_jedi_times_the_jedi_build_of_the_checkout_of_a_task(tmp_path, caps
 # --- long-files (runbook section 5) ---
 
 def test_long_files_counts_the_largest_python_files_of_one_checkout_per_repo(tmp_path, capsys):
+    # rig-11: only files that K3 counts, those with a non-test function of the graph; not a large data module.
     wd, cache = runnable(tmp_path, "dev-1")
     tree = cache / "trees" / f"o__shop@{'c' * 12}"
-    largest = sorted(tree.rglob("*.py"), key=lambda path: (-path.stat().st_size, path))[:3]
+    (tree / "shop" / "table.py").write_text("TABLE = [\n" + "    1,\n" * 5000 + "]\n")
+    (tree / "tests" / "test_api.py").write_text((tree / "tests" / "test_api.py").read_text() + "#" * 5000 + "\n")
+    with_functions = {node.path for node in wd.graph("dev-1").nodes.values() if not node.is_test}
+    largest = sorted((tree / path for path in with_functions), key=lambda path: (-path.stat().st_size, path))[:3]
     server = mock_server.start(flavor="strata")  # counts with /v1/messages/count_tokens, as Strata does
     try:
         url = f"http://127.0.0.1:{server.server_port}"
@@ -106,6 +110,29 @@ def test_long_files_counts_the_largest_python_files_of_one_checkout_per_repo(tmp
         tokens = mock_server.count_tokens(path.read_text(encoding="utf-8"))
         assert re.fullmatch(rf"o/shop {path.relative_to(tree)}: {path.stat().st_size // 1024} KiB, {tokens} Tokens, "
                             rf"\d+\.\d s", line)
+
+
+def test_long_files_names_a_file_the_server_does_not_count_and_goes_on(tmp_path, capsys):
+    # rig-11: an HTTP error other than an outage (400, 413) ended in a traceback.
+    wd, cache = runnable(tmp_path, "dev-1")
+    stub = Server()
+    serve = stub._post
+    stub._post = lambda path, body: ((413, {"error": "zu groß"}) if path == "/tokenize" and "def place" in
+                                     body["content"] else serve(path, body))
+    try:
+        code, out, _ = check(capsys, "long-files", "--work", str(wd.root), "--cache", str(cache), "--server", stub.url)
+    finally:
+        stub.close()
+    assert code == 0 and len(out.splitlines()) == 3
+    assert re.search(r"^o/shop shop/service\.py: \d+ KiB, HTTP 413 beim Zählen \(.+\)$", out, re.MULTILINE)
+
+
+def test_long_files_needs_the_graph_of_the_checkout(tmp_path, capsys):
+    wd, cache = runnable(tmp_path, "dev-1")
+    wd.graph_file("dev-1").unlink()
+    code, _, err = check(capsys, "long-files", "--work", str(wd.root), "--cache", str(cache), "--server",
+                         closed_port_url())
+    assert code == 1 and err.strip() == "Straßennetz fehlt für dev-1; zuerst `liniennetz graphs`."
 
 
 def test_long_files_without_checkouts_names_the_step_that_makes_them(tmp_path, capsys):
@@ -227,6 +254,14 @@ def test_k3_selections_compare_the_stations_of_each_bucket_with_k(tmp_path, caps
     ]
 
 
+def test_k3_selections_without_any_selection_name_the_step_that_makes_them(tmp_path, capsys):
+    # A K3 build that stopped before its first selection read like a pass: "0 von 0".
+    wd = workdir(tmp_path / "work", {"dev": [Task("t1", "o/shop", "c" * 40, ISSUE, "")]})
+    code, out, err = check(capsys, "k3-selections", "--work", str(wd.root))
+    assert (code, out) == (1, "") and err.strip() == (
+        f"Keine K3-Auswahl unter {wd.root / 'maps' / 'K3' / 'selections'}; zuerst `liniennetz maps --kind K3`.")
+
+
 # --- pilot (runbook section 6) ---
 
 def test_pilot_counts_per_condition_what_the_harness_logs(tmp_path, capsys):
@@ -244,18 +279,19 @@ def test_pilot_counts_per_condition_what_the_harness_logs(tmp_path, capsys):
     ]
     run_condition("K0", [task], ctx, FakeLLM(replies), wd.runs("dev"), words)
     mapped = reply_tool("antworte", {"funktionen": ["S4", "OrderService.place [shop/service.py]", "kaputt"]})
+    mapped = replace(mapped, meta={"cached_tokens": 1200})  # rig-10: the first request found a cache of before
     run_condition("K4", [task], ctx, FakeLLM([mapped]), wd.runs("dev"), words)  # S4 reads through the map
     writing = wd.runs("dev") / "K1" / "t1.jsonl"  # a run that is being written: its last line is cut off
     writing.parent.mkdir(parents=True)
     writing.write_text('{"kind": "start", "instance_id": "t1"}\n{"kind": "call", "st')
     code, out, _ = check(capsys, "pilot", "--work", str(wd.root), "--cache", str(tmp_path / "cache"))
     assert code == 0 and out.splitlines() == [
-        "| Bedingung | Läufe | Aufrufe | length | abgeschnitten | Cache leer | Fehler: | llm_error | ohne Werkzeug "
-        "| unlesbar |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
-        "| K0 | 1 | 3 | 1 | 1 | 1 | 1 | 1 | 1 | 2 |",
-        "| K1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |",
-        "| K4 | 1 | 1 | 0 | 0 | 0 | 0 | 0 | 0 | 1 |",
+        "| Bedingung | Läufe | Aufrufe | length | abgeschnitten | Cache leer | Cache Schritt 1 | Fehler: | llm_error "
+        "| ohne Werkzeug | unlesbar |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| K0 | 1 | 3 | 1 | 1 | 1 | 0 | 1 | 1 | 1 | 2 |",
+        "| K1 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |",
+        "| K4 | 1 | 1 | 0 | 0 | 0 | 1 | 0 | 0 | 0 | 1 |",
     ]
 
 

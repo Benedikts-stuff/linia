@@ -21,7 +21,10 @@
 #            MAX_RESTARTS (3)  CANARY ($RIG_DIR/canary.json; leer = ohne Kanarienvogel)
 #            STRICT (1; 0 = Warnungen der Bereitschaftsprüfung halten die Schleife nicht an)
 #            RESTART_WAIT (120: Sekunden nach einem Ausfall, in denen die Startschleife llama-server neu startet)
-# Exit-Codes: 0 fertig, 3 zu viele Ausfälle, 4 Server nicht bereit, 64 falscher Aufruf, sonst der von `run`.
+# Nur eine Schleife zur Zeit: night.sh sperrt $RIG_DIR/night.lock mit flock (Ruling 69); eine zweite Instanz würde
+# jede Aufgabe doppelt laufen lassen und die Protokolle mischen. Ohne flock (macOS) läuft sie ohne Sperre, mit Hinweis.
+# Exit-Codes: 0 fertig, 3 zu viele Ausfälle, 4 Server nicht bereit, 64 falscher Aufruf oder night.sh läuft schon,
+# sonst der von `run`.
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/.." && pwd)
@@ -49,6 +52,12 @@ for arg in "$@"; do
 done
 cd "$REPO"
 mkdir -p "$RIG/starts" "$RIG/logs"
+exec 9> "$RIG/night.lock"  # held until night.sh ends, also when it is killed
+if command -v flock > /dev/null; then
+  flock -n 9 || { echo "night.sh läuft schon (Sperre $RIG/night.lock)" >&2; exit 64; }
+else
+  echo "flock fehlt: night.sh läuft ohne Sperre gegen eine zweite Instanz" >&2
+fi
 stamp=$(date +%Y%m%d-%H%M%S)
 runlog="$RIG/logs/run-$stamp.log"
 attempt="$RIG/logs/run-$stamp.last"  # the output of the latest `liniennetz run` alone
@@ -72,7 +81,7 @@ server_alive() { [ -f "$RIG/strata.pid" ] && kill -0 "$(cat "$RIG/strata.pid")" 
 reload_strata() {
   if ! server_alive; then
     say "server.py läuft nicht mehr: starte neu"
-    "$HERE/start-strata.sh" --background 2>&1 | tee -a "$runlog"
+    "$HERE/start-strata.sh" --background 9>&- 2>&1 | tee -a "$runlog"  # the server outlives night.sh: not its lock
     return "${PIPESTATUS[0]}"
   fi
   # POST /load answers once the engine is READY (200) or has failed (503, also during the 10-minute lockout after

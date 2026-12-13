@@ -37,20 +37,22 @@ class CallSite:
 def build_graph(repo_root: Path, resolver: str = "name") -> CodeGraph:
     """Straßennetz of the repo: all function nodes and the call edges that resolver finds.
 
-    resolver is "name" (NameResolver) or "jedi" (JediResolver: more precise, much slower).
+    resolver is "name" (NameResolver) or "jedi" (JediResolver: more precise, much slower). The graph names its
+    resolver and, for Jedi, the call sites at which Jedi raised; they stay unresolved (Ruling 62).
     """
     if resolver not in ("name", "jedi"):
         raise ValueError(f"Unbekannter Resolver {resolver!r}; erlaubt sind 'name' und 'jedi'.")
     nodes, skipped = index_functions(repo_root)
-    if resolver == "name":
+    jedi_resolver = JediResolver(repo_root, nodes) if resolver == "jedi" else None
+    if jedi_resolver is None:
         resolve = name_resolver(repo_root, nodes, sorted({node.path for node in nodes.values()})).resolve
     else:
-        resolve = JediResolver(repo_root, nodes).resolve
+        resolve = jedi_resolver.resolve
     edges: dict[str, set[str]] = {}
     for caller, sites in extract_calls(repo_root, nodes).items():
         if callees := {callee for site in sites for callee in resolve(nodes[caller], site)}:
             edges[caller] = callees
-    return CodeGraph(nodes, edges, skipped)
+    return CodeGraph(nodes, edges, skipped, resolver, jedi_resolver.errors if jedi_resolver else 0)
 
 
 def extract_calls(repo_root: Path, nodes: dict[str, FunctionNode]) -> dict[str, list[CallSite]]:
@@ -76,24 +78,36 @@ def module_imports(repo_root: Path, path: str) -> set[str]:
     submodule x/y. Relative imports count from the package of path; absolute imports are also
     looked up below src/.
     """
-    return _scan_imports(repo_root, path)[0]
+    return _scan_imports(repo_root, path).files
 
 
 def import_bindings(repo_root: Path, path: str) -> dict[str, set[str]]:
     """Names that the from-imports of the file path bind, anywhere in the file, each with the ids it may stand for.
 
     from x import y binds y, from x import y as z binds z, both to the id of a module-level function y in a
-    repo file of x as module_imports finds it; an id counts only if it is a node. import x and star imports
-    bind no function here.
+    repo file of x as module_imports finds it. The ids need not be nodes (y may be a class or a submodule);
+    NameResolver keeps only those that are. import x and star imports bind no function here.
     """
-    return _scan_imports(repo_root, path)[1]
+    return _scan_imports(repo_root, path).bindings
+
+
+def outside_names(repo_root: Path, path: str) -> set[str]:
+    """Names that the imports of the file path bind only to modules outside the repo (Ruling 64), anywhere in the file.
+
+    import x binds x, import x.y as z binds z, from x import y binds y (or its alias): to a module outside the repo
+    if no repo file or folder below the repo root or src/ has the top-level name of x. Relative imports stay in the
+    repo, and a name that an import binds to the repo as well (e.g. in try/except ImportError) is left out.
+    """
+    return _scan_imports(repo_root, path).outside
 
 
 def name_resolver(repo_root: Path, nodes: dict[str, FunctionNode], paths: Iterable[str]) -> NameResolver:
-    """NameResolver over nodes with the imports and import bindings of the callers' files paths, one parse each."""
+    """NameResolver over nodes with the imports, import bindings and outside names of the callers' files paths, one
+    parse each."""
     scans = {path: _scan_imports(repo_root, path) for path in paths}
-    return NameResolver(nodes, {path: files for path, (files, _) in scans.items()},
-                        {path: bound for path, (_, bound) in scans.items()})
+    return NameResolver(nodes, {path: scan.files for path, scan in scans.items()},
+                        {path: scan.bindings for path, scan in scans.items()},
+                        {path: scan.outside for path, scan in scans.items()})
 
 
 def is_test_path(path: str) -> bool:
@@ -123,14 +137,14 @@ def index_source(path: str, source: str) -> dict[str, FunctionNode]:
 def index_functions(repo_root: Path) -> tuple[dict[str, FunctionNode], list[str]]:
     """Nodes of all *.py files below repo_root and the sorted relative paths of skipped files.
 
-    A file is skipped if it is not UTF-8 or does not parse.
+    A file is skipped if it cannot be read (Ruling 62), is not UTF-8 or does not parse.
     """
     nodes: dict[str, FunctionNode] = {}
     skipped: list[str] = []
     for path in _python_files(repo_root):
         try:
             nodes.update(index_source(path, (repo_root / path).read_text(encoding="utf-8")))
-        except (SyntaxError, ValueError):  # ValueError includes UnicodeDecodeError
+        except (OSError, SyntaxError, ValueError):  # ValueError includes UnicodeDecodeError
             skipped.append(path)
     return nodes, skipped
 
@@ -157,27 +171,47 @@ def _definitions(node: ast.AST, prefix: str = "") -> Iterator[tuple[str, _Functi
             yield from _definitions(child, prefix)
 
 
-def _scan_imports(repo_root: Path, path: str) -> tuple[set[str], dict[str, set[str]]]:
-    """module_imports and import_bindings of the file path."""
+@dataclass(frozen=True)
+class _Imports:
+    """module_imports (files), import_bindings (bindings) and outside_names (outside) of one file."""
+
+    files: set[str]
+    bindings: dict[str, set[str]]
+    outside: set[str]
+
+
+def _scan_imports(repo_root: Path, path: str) -> _Imports:
     package = path.split("/")[:-1]
     absolute_roots = tuple(root for root in _SOURCE_ROOTS if (repo_root / root).is_dir())
     found: set[str] = set()
     bound: dict[str, set[str]] = defaultdict(set)
+    outside: set[str] = set()
+    inside: set[str] = set()
     for node in ast.walk(_parse(path, _read(repo_root, path))):
         if isinstance(node, ast.Import):
             for alias in node.names:
-                found |= _module_files(repo_root, alias.name.split("."), absolute_roots)
+                parts = alias.name.split(".")
+                found |= _module_files(repo_root, parts, absolute_roots)
+                in_repo = _in_repo(repo_root, parts[0], absolute_roots)
+                (inside if in_repo else outside).add(alias.asname or parts[0])
         elif isinstance(node, ast.ImportFrom) and (base := _import_base(package, node)) is not None:
             roots = absolute_roots if node.level == 0 else ("",)
             modules = _module_files(repo_root, base, roots)
             found |= modules
             package_roots = tuple(root for root in roots if (repo_root / root / "/".join(base)).is_dir())
+            in_repo = node.level > 0 or (bool(base) and _in_repo(repo_root, base[0], absolute_roots))
             for alias in node.names:
                 if alias.name != "*":
                     found |= _module_files(repo_root, [*base, alias.name], package_roots)
                     if modules:
                         bound[alias.asname or alias.name] |= {node_id(module, alias.name) for module in modules}
-    return found, dict(bound)
+                    (inside if in_repo else outside).add(alias.asname or alias.name)
+    return _Imports(found, dict(bound), outside - inside)
+
+
+def _in_repo(repo_root: Path, top: str, roots: tuple[str, ...]) -> bool:
+    """Whether the top-level module top is the repo's: a file top.py or a folder top (a namespace package too)."""
+    return any((repo_root / f"{root}{top}.py").is_file() or (repo_root / f"{root}{top}").is_dir() for root in roots)
 
 
 def _read(repo_root: Path, path: str) -> str:
@@ -229,17 +263,18 @@ def _module_files(repo_root: Path, parts: list[str], roots: tuple[str, ...]) -> 
 
 
 def _python_files(repo_root: Path) -> list[str]:
-    """Sorted relative POSIX paths of all *.py files outside hidden and tool folders.
+    """Sorted relative POSIX paths of all *.py files outside hidden and tool folders, symlinks left out.
 
     Folders starting with "." and those in _SKIP_DIRS are skipped at every depth, those in
-    _ROOT_SKIP_DIRS only directly below repo_root (e.g. conan/tools/env is a package).
+    _ROOT_SKIP_DIRS only directly below repo_root (e.g. conan/tools/env is a package). A symlinked
+    file, perhaps a broken one, is no file of the repo's own (Ruling 62); os.walk enters no symlinked folder.
     """
     paths: list[str] = []
     for folder, subfolders, files in os.walk(repo_root, onerror=_raise):
         rel = Path(folder).relative_to(repo_root)
         skip = (_SKIP_DIRS | _ROOT_SKIP_DIRS) if not rel.parts else _SKIP_DIRS
         subfolders[:] = [d for d in subfolders if not d.startswith(".") and d not in skip]
-        paths += [(rel / f).as_posix() for f in files if f.endswith(".py")]
+        paths += [(rel / f).as_posix() for f in files if f.endswith(".py") and not Path(folder, f).is_symlink()]
     return sorted(paths)
 
 

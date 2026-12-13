@@ -3,7 +3,8 @@
 They were Python heredocs in the runbook, bound to internal names and to the log schema without a test (Ruling 47):
 - prune-trees (section 1): rm lines for the checkouts that neither dev, test nor reserve A needs, and their size;
 - time-jedi (section 4): the Jedi build of the Straßennetz of one task's checkout, timed (Ruling 25);
-- long-files (section 5): the server's token count of the largest Python files of one checkout per repo, timed;
+- long-files (section 5): the server's token count of the largest Python files that K3 sums up, of one checkout per
+  repo, timed;
 - k1-sources (section 5): sources and aider versions of the K1 maps per split, the PageRank share among the test
   tasks against its limit (Ruling 32), other aider versions (Ruling 43) and why PageRank stood in;
 - k3-selections (section 5): the stations of each K3 selection against k (Ruling 28);
@@ -23,6 +24,7 @@ import os
 import shlex
 import sys
 import time
+import urllib.error
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from itertools import groupby
@@ -37,6 +39,7 @@ from liniennetz.eval.answer import canonicalize
 from liniennetz.graph.build import build_graph
 from liniennetz.graph.model import CodeGraph
 from liniennetz.harness.llm import ServerDown, llama_token_counter
+from liniennetz.maps.llm_map import summary_paths
 from liniennetz.maps.model import choose_k
 from liniennetz.pipeline import Workdir, read_json, read_jsonl, run_map
 
@@ -45,8 +48,8 @@ _MAPPED_SPLITS = ("dev", "test", "reserve_a")  # those with maps and runs: their
 _LONG_FILES = 3  # per repo
 _MAX_PAGERANK_SHARE = 0.05  # Ruling 32: more PageRank among the test tasks is looked into before the freeze
 _REASONS = 3  # why PageRank stood in, for so many K1 maps
-_PILOT_COLUMNS = ("Läufe", "Aufrufe", "length", "abgeschnitten", "Cache leer", "Fehler:", "llm_error", "ohne Werkzeug",
-                  "unlesbar")
+_PILOT_COLUMNS = ("Läufe", "Aufrufe", "length", "abgeschnitten", "Cache leer", "Cache Schritt 1", "Fehler:",
+                  "llm_error", "ohne Werkzeug", "unlesbar")
 _OPTIONS: dict[str, dict[str, Any]] = {  # the CLI's defaults
     "work": {"type": Path, "default": Path("data/phase0"), "help": "Arbeitsverzeichnis (Standard: data/phase0)"},
     "cache": {"type": Path, "default": Path("cache"), "help": "Repo-Cache (Standard: cache)"},
@@ -86,7 +89,8 @@ def cmd_prune_trees(args: argparse.Namespace) -> int:
 
 
 def cmd_time_jedi(args: argparse.Namespace) -> int:
-    """The Straßennetz of the checkout of one task, built with Jedi and timed; Jedi's cache goes below --cache."""
+    """The Straßennetz of the checkout of one task, built with Jedi and timed, with the call sites at which Jedi
+    raised (Ruling 62); Jedi's cache goes below --cache."""
     task = _task(Workdir(args.work), args.task)
     root = checkout(github_url(task.repo), task.base_commit, args.cache)
     use_jedi_cache(args.cache)
@@ -94,22 +98,32 @@ def cmd_time_jedi(args: argparse.Namespace) -> int:
     graph = build_graph(root, "jedi")
     seconds = time.perf_counter() - start
     print(f"{task.repo} ({task.instance_id}): Straßennetz mit Jedi in {seconds:.1f} s, {len(graph.nodes)} Knoten, "
-          f"{sum(map(len, graph.edges.values()))} Kanten")
+          f"{sum(map(len, graph.edges.values()))} Kanten, {graph.jedi_errors} Jedi-Fehler (als unaufgelöst gezählt)")
     return 0
 
 
 def cmd_long_files(args: argparse.Namespace) -> int:
     """Tokens of the _LONG_FILES largest Python files of one checkout per repo of the mapped splits, as the server
-    counts them, and the seconds each count took: K3 counts whole files with the same counter to sum them up."""
-    if not (trees := _one_tree_per_repo(_tasks(Workdir(args.work), _MAPPED_SPLITS), args.cache)):
+    counts them, and the seconds each count took: K3 counts whole files with the same counter to sum them up. Only the
+    files K3 sums up count, those with a non-test function of the task's graph (rig-11); a file the server refuses to
+    count (an HTTP error other than an outage) is named with its status."""
+    wd = Workdir(args.work)
+    if not (trees := _one_tree_per_repo(_tasks(wd, _MAPPED_SPLITS), args.cache)):
         raise Refused(f"Keine Checkouts der Aufgaben unter {args.cache / 'trees'}; zuerst `liniennetz graphs`.")
     count = llama_token_counter(args.server)
-    for repo, tree in trees:
-        for path in _largest_python_files(tree, _LONG_FILES):
+    for repo, task, tree in trees:
+        files = sorted((tree / path for path in summary_paths(_graph(wd, task.instance_id))),
+                       key=lambda path: (-path.stat().st_size, path))
+        for path in files[:_LONG_FILES]:
             start = time.perf_counter()
-            tokens = count(path.read_text(encoding="utf-8", errors="replace"))
-            print(f"{repo} {path.relative_to(tree)}: {path.stat().st_size // 1024} KiB, {tokens} Tokens, "
-                  f"{time.perf_counter() - start:.1f} s", flush=True)
+            line = f"{repo} {path.relative_to(tree)}: {path.stat().st_size // 1024} KiB"
+            try:
+                tokens = count(path.read_text(encoding="utf-8", errors="replace"))
+            except urllib.error.HTTPError as error:
+                error.close()
+                print(f"{line}, HTTP {error.code} beim Zählen ({error.reason})", flush=True)
+                continue
+            print(f"{line}, {tokens} Tokens, {time.perf_counter() - start:.1f} s", flush=True)
     return 0
 
 
@@ -155,6 +169,9 @@ def cmd_k3_selections(args: argparse.Namespace) -> int:
         at.setdefault((task.repo, task.base_commit), task)
     rows = [(task, read_json(path)) for (repo, commit), task in at.items()
             if (path := wd.selection_file(repo, commit)).exists()]
+    if not rows:
+        raise Refused(f"Keine K3-Auswahl unter {wd.root / 'maps' / 'K3' / 'selections'}; zuerst `liniennetz maps "
+                      f"--kind K3`.")
     few = 0
     for task, pick in rows:
         functions = len(wd.graph(task.instance_id).non_test_ids())
@@ -182,7 +199,8 @@ def pilot_counts(wd: Workdir, cache: Path) -> dict[str, Counter[str]]:
 
     Läufe (result events), Aufrufe (call events), length (calls cut off at max_tokens), abgeschnitten (of these, those
     whose cut-off tool call Strata dropped: cut_off in strata_unread_tool_markup), Cache leer (steps after the first
-    with cached_tokens 0), Fehler: (tool results with a line that starts so), llm_error (failed calls), ohne Werkzeug
+    with cached_tokens 0), Cache Schritt 1 (first steps with cached_tokens above 0: the run found a cache of the runs
+    before it, rig-10), Fehler: (tool results with a line that starts so), llm_error (failed calls), ohne Werkzeug
     (calls whose reply has no tool call, which only get the hint) and unlesbar (entries of the final answers that name
     no function as the report reads them: with the task's Straßennetz, its checkout below cache and the map the run
     saw). A line cut off by a run that is being written counts as no event.
@@ -212,6 +230,7 @@ def _count_events(tally: Counter[str], log: Path) -> list[str]:
             tally["length"] += event["finish_reason"] == "length"
             tally["abgeschnitten"] += "cut_off" in json.dumps(meta.get("strata_unread_tool_markup"))
             tally["Cache leer"] += event["step"] > 1 and meta.get("cached_tokens") == 0
+            tally["Cache Schritt 1"] += event["step"] == 1 and (meta.get("cached_tokens") or 0) > 0
             tally["ohne Werkzeug"] += not event["tool_calls"]
         elif event["kind"] == "tool":
             tally["Fehler:"] += any(line.startswith("Fehler:") for line in event["result"].splitlines())
@@ -278,23 +297,18 @@ def _size(tree: Path) -> int:
     return sum((Path(folder) / name).lstat().st_size for folder, _, names in os.walk(tree) for name in names)
 
 
-def _one_tree_per_repo(tasks: list[Task], cache: Path) -> list[tuple[str, Path]]:
-    """Per repo of tasks (by name) the checkout of its first task (by instance id) that has one."""
+def _one_tree_per_repo(tasks: list[Task], cache: Path) -> list[tuple[str, Task, Path]]:
+    """Per repo of tasks (by name) its first task (by instance id) that has a checkout, and the checkout."""
     by_repo: dict[str, list[Task]] = defaultdict(list)
     for task in tasks:
         by_repo[task.repo].append(task)
     found = []
     for repo, repo_tasks in sorted(by_repo.items()):
-        trees = (tree_path(github_url(repo), task.base_commit, cache)
+        trees = ((task, tree_path(github_url(repo), task.base_commit, cache))
                  for task in sorted(repo_tasks, key=lambda task: task.instance_id))
-        if tree := next((tree for tree in trees if tree.is_dir()), None):
-            found.append((repo, tree))
+        if first := next(((task, tree) for task, tree in trees if tree.is_dir()), None):
+            found.append((repo, *first))
     return found
-
-
-def _largest_python_files(tree: Path, n: int) -> list[Path]:
-    files = [path for path in tree.rglob("*.py") if path.is_file()]
-    return sorted(files, key=lambda path: (-path.stat().st_size, path))[:n]
 
 
 def _k1_map(wd: Workdir, task: Task) -> dict[str, Any] | None:

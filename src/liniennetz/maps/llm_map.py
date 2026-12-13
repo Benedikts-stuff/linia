@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from collections import defaultdict
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from math import ceil
 from pathlib import Path
@@ -35,19 +36,31 @@ class LLMMapStats:
     files: int
 
 
-def summarize_files(repo_root: Path, graph: CodeGraph, llm: LLMClient,
-                    count: TokenCounter) -> dict[str, str]:
-    """Role in at most two sentences of each file with a non-test function, by sorted path.
+def summary_paths(graph: CodeGraph) -> list[str]:
+    """The files that summarize_files sums up: those with a non-test function, sorted."""
+    return sorted({graph.nodes[nid].path for nid in graph.non_test_ids()})
 
-    The model sees the first SUMMARY_FILE_TOKENS tokens of the file and may answer SUMMARY_MAX_TOKENS tokens.
+
+def summarize_files(repo_root: Path, graph: CodeGraph, llm: LLMClient, count: TokenCounter,
+                    done: Mapping[str, str] | None = None,
+                    on_summary: Callable[[str, str], None] | None = None) -> dict[str, str]:
+    """Role in at most two sentences of each file of summary_paths, by sorted path.
+
+    The model sees the first SUMMARY_FILE_TOKENS tokens of the file and may answer SUMMARY_MAX_TOKENS tokens. A file
+    in done keeps its summary from there without a call; on_summary(path, summary) follows each new one, so that it
+    can be saved at once.
     """
-    paths = sorted({graph.nodes[nid].path for nid in graph.non_test_ids()})
     summaries = {}
-    for path in paths:
+    for path in summary_paths(graph):
+        if done is not None and path in done:
+            summaries[path] = done[path]
+            continue
         source = (repo_root / path).read_text(encoding="utf-8", errors="replace")
         prompt = _summary_prompt(path, truncate_to_tokens(source, SUMMARY_FILE_TOKENS, count))
         reply = llm.chat([{"role": "user", "content": prompt}], max_tokens=SUMMARY_MAX_TOKENS)
         summaries[path] = (reply.content or "").strip()
+        if on_summary is not None:
+            on_summary(path, summaries[path])
     return summaries
 
 

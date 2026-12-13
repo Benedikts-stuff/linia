@@ -13,7 +13,8 @@
    it (ServerDown) exits with 2, an error answer such as HTTP 400 or 500 with 1.
 
 With --record DIR, the answers of /health and /props, the engine block of /metrics and the engine's last start line
-go to DIR, as an attachment for freeze --attach.
+go to DIR, as an attachment for freeze --attach; with --canary too, also a copy of the canary reference (canary.json),
+so that the freeze hashes it (Ruling 70).
 
 Exit code: 0 ready, 1 a check failed (with --strict also a warning), 2 server unreachable or engine not loaded; argparse
 also exits with 2 for a wrong call, an --env file that cannot be read included. The expected lines come from the
@@ -26,6 +27,7 @@ import argparse
 import hashlib
 import json
 import re
+import shutil
 import time
 import urllib.error
 import urllib.request
@@ -284,7 +286,8 @@ def run_checks(server: str, *, engine_log: Path | None = None, engine_offset: in
     health = wait_loaded(server, timeout, poll)
     if health is None:
         return 2, [Check("health", FAIL, f"{server}/health antwortet nicht mit geladener Engine "
-                                         f"(nach {timeout:.0f} s); Strata: curl -X POST {server}/load")]
+                                         f"(nach {timeout:.0f} s); Strata: curl -s -X POST -H 'Content-Type: "
+                                         f"application/json' -d '{{}}' {server}/load")]
     checks = [Check("health", OK, "Server antwortet, Engine geladen")]
     props = get_json(f"{server}/props")
     metrics = get_json(f"{server}/metrics") if is_strata(health) else None
@@ -309,6 +312,8 @@ def run_checks(server: str, *, engine_log: Path | None = None, engine_offset: in
             checks.append(Check("kanarienvogel", FAIL, f"Anfrage gescheitert: {type(error).__name__}: {error}"))
         else:
             checks.append(check_canary(answer, canary, write_canary))
+        if record is not None and canary.is_file():
+            shutil.copyfile(canary, record / "canary.json")
     return (1 if any(c.level == FAIL for c in checks) else 0), checks
 
 

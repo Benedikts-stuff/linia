@@ -37,6 +37,11 @@ esac
 FAKE_CURL = """#!/bin/sh
 echo "curl $*" >> "$FAKE_DIR/calls"
 """
+# Stand-in for flock: logs its call and exits with $FAKE_FLOCK (1: another night.sh holds the lock).
+FAKE_FLOCK = """#!/bin/sh
+echo "flock $*" >> "$FAKE_DIR/locks"
+exit "${FAKE_FLOCK:-0}"
+"""
 
 
 def test_there_are_the_three_scripts():
@@ -50,8 +55,9 @@ def test_scripts_parse_and_are_executable(script):
     assert os.access(script, os.X_OK)
 
 
-def night(tmp_path, *args, runs="", **env):
-    """Exit code, output and the calls to uv and curl of `rig/night.sh args` with the stand-ins.
+def night(tmp_path, *args, runs="", flock=True, **env):
+    """Exit code, output and the calls to uv and curl of `rig/night.sh args` with the stand-ins (flock's only with
+    flock).
 
     night.sh runs from a copy in tmp_path/repo/rig, so the work dir it reads (data/phase0 below the repo) is the
     test's own.
@@ -60,7 +66,7 @@ def night(tmp_path, *args, runs="", **env):
     for folder in (bin_dir, fake, script.parent):
         folder.mkdir(parents=True, exist_ok=True)
     shutil.copy2(RIG / "night.sh", script)
-    for name, text in (("uv", FAKE_UV), ("curl", FAKE_CURL)):
+    for name, text in (("uv", FAKE_UV), ("curl", FAKE_CURL), *([("flock", FAKE_FLOCK)] if flock else [])):
         (bin_dir / name).write_text(text)
         (bin_dir / name).chmod(0o755)
     variables = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path), "RIG_DIR": str(tmp_path / "rig"),
@@ -163,3 +169,34 @@ def test_night_reloads_strata_and_checks_with_the_start_env_and_the_canary(tmp_p
     assert ready_again.split(" --record")[0] == ready.split(" --record")[0]
     assert run == run_again == "uv run liniennetz --server http://127.0.0.1:8091 run --split dev --condition K0"
     assert load.startswith("curl ") and "-X POST" in load and load.endswith(" http://127.0.0.1:8091/load")
+
+
+def test_night_refuses_a_second_instance_by_its_lock(tmp_path):
+    # Ruling 69: a second night.sh (tmux new instead of tmux attach) would run every task twice and mix the logs.
+    code, out, calls = night(tmp_path, "--split", "dev", "--condition", "K0", runs="0")
+    assert code == 0 and (tmp_path / "fake" / "locks").read_text() == "flock -n 9\n"
+    assert (tmp_path / "rig" / "night.lock").exists()
+    code, out, calls = night(tmp_path / "again", "--split", "dev", "--condition", "K0", runs="0", FAKE_FLOCK="1")
+    assert code == 64 and f"night.sh läuft schon (Sperre {tmp_path / 'again' / 'rig' / 'night.lock'})" in out
+    assert calls == []
+
+
+@pytest.mark.skipif(shutil.which("flock") is not None, reason="this system has flock")
+def test_night_runs_without_a_lock_where_flock_is_missing(tmp_path):
+    # macOS bash 3.2 has no flock; night.sh is only used on the RIG, so it says so and goes on.
+    code, out, _ = night(tmp_path, "--split", "dev", "--condition", "K0", runs="0", flock=False)
+    assert code == 0 and "flock fehlt: night.sh läuft ohne Sperre gegen eine zweite Instanz" in out
+
+
+def test_a_server_that_night_starts_does_not_inherit_its_lock(tmp_path):
+    # server.py runs on after night.sh in the background; holding fd 9, it would keep the lock and refuse every later
+    # night.sh as "läuft schon".
+    script_dir = tmp_path / "repo" / "rig"
+    script_dir.mkdir(parents=True)
+    start = script_dir / "start-strata.sh"
+    start.write_text('#!/bin/sh\nif { true >&9; } 2> /dev/null; then echo "fd 9 offen"; else echo "fd 9 zu"; fi '
+                     '>> "$FAKE_DIR/calls"\n')
+    start.chmod(0o755)
+    code, out, calls = night(tmp_path, "--split", "dev", "--condition", "K0", runs="down 0", ENGINE="strata")
+    assert code == 0 and "server.py läuft nicht mehr: starte neu" in out
+    assert calls[2] == "fd 9 zu"
