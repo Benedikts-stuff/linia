@@ -1,8 +1,9 @@
 """Commands of the Phase 0 runbook: liniennetz [options] <command> [options].
 
 Each command reads and writes the work directory (--work, see pipeline.Workdir) and may be started again: finished
-results are kept unless --force. Exit codes: 0 done, 1 refused (the message says why), 2 server not reachable (a new
-start resumes).
+results are kept unless --force. A finished run log counts only if its run used the current prompt, and on test and
+the reserves a finished run is never repeated (see cmd_run). Exit codes: 0 done, 1 refused (the message says why), 2
+server not reachable (a new start resumes).
 """
 
 from __future__ import annotations
@@ -35,10 +36,10 @@ from liniennetz.harness.llm import ServerDown, engine_marker
 from liniennetz.harness.log import RunLogger
 from liniennetz.pipeline import (MAP_KINDS, PAST_MAP, Meter, ServerCounter, Workdir, agreement, append_jsonl,
                                  build_k3_maps, build_map_file, build_task_graph, check_health, coverage_of_task,
-                                 evaluate_run, label_target, load_context, logged_result, make_client, named_sha256,
-                                 preregistration_text, probe_tools, read_json, read_jsonl, read_preregistration,
-                                 round_robin, run_condition, server_props, sha256_file, sha256_path, task_fixes,
-                                 write_json, write_jsonl)
+                                 evaluate_run, label_target, load_context, logged_prompt, logged_result, make_client,
+                                 named_sha256, preregistration_text, probe_tools, read_json, read_jsonl,
+                                 read_preregistration, round_robin, run_condition, server_props, sha256_file,
+                                 sha256_path, stale_logs, task_fixes, write_json, write_jsonl)
 
 SERVER_DOWN = "Server nicht erreichbar, Lauf abgebrochen; ein neuer Start setzt fort."
 _SPLITS = ("dev", "test", "reserve_a", "reserve_b")
@@ -235,8 +236,11 @@ def cmd_probe_tools(args: argparse.Namespace) -> int:
     """Tool probe against the server, and its decode speed."""
     protocol = _protocol(args)
     meter = Meter(make_client(args.server, protocol, _effort(_effort_name(args))))
-    valid, total = probe_tools(meter)
+    errors: list[str] = []
+    valid, total = probe_tools(meter, errors=errors)
     print(f"Gültige Werkzeugaufrufe ({protocol}): {valid} von {total}")
+    if errors:
+        print(f"Fehlgeschlagene Anfragen: {len(errors)} von {total}, als ungültig gezählt; die erste: {errors[0]}")
     speed = meter.completion_tokens / meter.seconds if meter.seconds else 0.0
     print(f"Tokens pro Sekunde: {speed:.1f} ({meter.completion_tokens} Tokens in {meter.seconds:.1f} s)")
     if valid < _PROBE_MIN_VALID:
@@ -300,16 +304,30 @@ def cmd_freeze(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
-    """Agent runs of one condition or all, in blocks of _BLOCK tasks taken in turns over the repos."""
+    """Agent runs of one condition or all, in blocks of _BLOCK tasks taken in turns over the repos.
+
+    A finished log counts only if its run used the current prompt. On dev, logs of another prompt run again, and
+    --force deletes the logs of the chosen tasks and conditions first (after a change that the prompt hash does not
+    show, such as one of the harness or the map format). On test and the reserves a finished run is never repeated:
+    run refuses --force, logs of another prompt, and logs of an earlier freeze (_require_own_runs); after a new freeze
+    all runs start over in a fresh folder.
+    """
     wd = Workdir(args.work)
     tasks = _split_tasks(wd, (args.split,))
+    if args.force and args.split in _FROZEN_SPLITS:
+        raise Refused(f"Start verweigert: --force gilt nur für dev; auf {args.split} wird kein fertiger Lauf "
+                      f"wiederholt. Nach einem neuen Freeze starten alle Läufe von vorn: "
+                      f"{_set_aside(wd.runs(args.split), 'alt')}")
     frozen = _guard(args, wd, args.split) if args.split in _FROZEN_SPLITS else None
     settings = _settings(args, frozen)
     conditions = CONDITIONS if args.condition == "all" else (args.condition,)
     members = _members(args.split, tasks, conditions)
     ordered = [task for task in round_robin(tasks) if any(task.instance_id in members[c] for c in conditions)]
     ordered = ordered if args.limit is None else ordered[: args.limit]
-    _require_inputs(wd, {c: [task for task in ordered if task.instance_id in members[c]] for c in conditions})
+    chosen = {c: [task for task in ordered if task.instance_id in members[c]] for c in conditions}
+    _require_inputs(wd, chosen)
+    logs = [wd.runs(args.split) / c / f"{task.instance_id}.jsonl" for c in conditions for task in chosen[c]]
+    _prepare_logs(wd, args.split, logs, args.force)
     check_health(args.server)
     count = ServerCounter(args.server)
     count(_COUNT_PROBE)
@@ -341,24 +359,41 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def cmd_report(args: argparse.Namespace) -> int:
-    """Report of the finished runs with the G0 verdict, to report.md and stdout."""
+    """Report of the finished runs with the G0 verdict, to report.md and stdout.
+
+    Only logs whose run used the reported prompt (the frozen one, else the current one) count. On dev the others are
+    left out and named in the metadata (run starts them again); on test and the reserves they, and logs of an
+    earlier freeze, are refused.
+    """
     wd = Workdir(args.work)
     splits = [args.split, *(["reserve_a"] if args.with_reserve and args.split != "reserve_a" else [])]
+    frozen = read_preregistration(wd.preregistration_file) if wd.preregistration_file.exists() else {}
+    prompt = frozen.get("prompt_sha256") or prompt_hash()
     records: dict[str, list[dict]] = defaultdict(list)
     hard: dict[str, bool] = {}
     repo_of: dict[str, str] = {}
+    stale: Counter[str] = Counter()
     for split in splits:
+        if split in _FROZEN_SPLITS:
+            _require_own_runs(wd, split)
+        other: list[Path] = []
         for task in _split_tasks(wd, (split,)):
             logs = {c: wd.runs(split) / c / f"{task.instance_id}.jsonl" for c in CONDITIONS}
-            if finished := {c: log for c, log in logs.items() if RunLogger.finished(log)}:
+            finished = {c: log for c, log in logs.items() if RunLogger.finished(log)}
+            current = {c: log for c, log in finished.items() if logged_prompt(log) == prompt}
+            other += [log for c, log in finished.items() if c not in current]
+            stale.update(c for c in finished if c not in current)
+            if current:
                 context = load_context(wd, args.cache, task, ())
                 hard[task.instance_id], repo_of[task.instance_id] = context.labels.hard, task.repo
-                for condition, log in finished.items():
+                for condition, log in current.items():
                     records[condition].append(evaluate_run(logged_result(log), context.labels, context.root,
                                                            context.graph))
-    frozen = read_preregistration(wd.preregistration_file) if wd.preregistration_file.exists() else {}
+        if other and split in _FROZEN_SPLITS:
+            raise _other_prompt(split, wd.runs(split), other, prompt)
     g0, basis = _g0(records, hard, frozen.get("primary", "all"))
-    text = build_report(dict(records), hard, g0, repo_of, _report_meta(wd, splits, frozen, records, basis))
+    text = build_report(dict(records), hard, g0, repo_of,
+                        _report_meta(wd, splits, frozen, prompt, records, basis, stale))
     (wd.root / "report.md").write_text(text, encoding="utf-8")
     print(text, end="")
     return 0
@@ -425,6 +460,10 @@ def _parser() -> argparse.ArgumentParser:
     run.add_argument("--limit", type=int, metavar="N", help="nur die ersten N Aufgaben, reihum über die Repos")
     run.add_argument("--workers", type=int,
                      help="parallele Läufe (Standard: 1; auf test und den Reserven aus der Vorregistrierung)")
+    run.add_argument("--force", action="store_true",
+                     help="nur dev: Protokolle der gewählten Aufgaben und Bedingungen löschen und neu laufen lassen, "
+                          "etwa nach Änderungen an Harness oder Kartenformat (einen geänderten Prompt erkennt run "
+                          "selbst); nach einem Abbruch ohne --force fortsetzen")
     report = command("report", cmd_report, "Bericht mit G0-Urteil nach report.md")
     report.add_argument("--split", choices=_SPLITS, required=True)
     report.add_argument("--with-reserve", action="store_true", help="Test und Reserve A gemeinsam auswerten")
@@ -496,6 +535,67 @@ def _guard(args: argparse.Namespace, wd: Workdir, split: str) -> dict[str, str]:
     _require_clean(top)
     _require_unchanged(top, _frozen(frozen, "git_commit"), wd.root)
     return frozen
+
+
+def _prepare_logs(wd: Workdir, split: str, logs: list[Path], force: bool) -> None:
+    """Deals with the existing logs among logs before a run, as cmd_run describes; stamps a frozen split's folder."""
+    folder, prompt = wd.runs(split), prompt_hash()
+    if split in _FROZEN_SPLITS:
+        _require_own_runs(wd, split)
+        if stale := stale_logs(logs, prompt):
+            raise _other_prompt(split, folder, stale, prompt)
+        _stamp_runs(wd, split)
+    elif force:
+        removed = [log for log in logs if log.exists()]
+        for log in removed:
+            log.unlink()
+        print(f"--force: {len(removed)} Protokolle gelöscht, diese Läufe starten neu.", flush=True)
+    elif stale := stale_logs(logs, prompt):  # run_condition deletes them
+        print(f"{len(stale)} fertige Läufe entstanden mit einem anderen Prompt und starten neu.", flush=True)
+
+
+def _require_own_runs(wd: Workdir, split: str) -> None:
+    """Refused if runs/<split> holds logs that were not made under the current preregistration.
+
+    Before its first run there, run stamps the folder with the SHA-256 of the preregistration (_stamp_runs). Logs
+    under another stamp, or without one, stem from an earlier freeze; after a new freeze all runs start over
+    (runbook Step 11), so they may neither be reused nor be reported.
+    """
+    folder = wd.runs(split)
+    if not any(folder.glob("*/*.jsonl")):
+        return
+    stamped = _run_stamp(wd, split)
+    current = sha256_file(wd.preregistration_file) if wd.preregistration_file.exists() else None
+    if stamped is None or stamped != current:
+        raise Refused(f"Die Protokolle in {folder} gehören nicht zur aktuellen Vorregistrierung (Stempel "
+                      f"{stamped or 'fehlt'}, Vorregistrierung {current or 'fehlt'}). Nach einem neuen Freeze starten "
+                      f"alle Läufe von vorn: {_set_aside(folder, (stamped or 'alt')[:12])}")
+
+
+def _run_stamp(wd: Workdir, split: str) -> str | None:
+    path = wd.run_stamp_file(split)
+    return path.read_text(encoding="utf-8").strip() if path.exists() else None
+
+
+def _stamp_runs(wd: Workdir, split: str) -> None:
+    """Stamps runs/<split> with the SHA-256 of the preregistration, unless it carries that stamp already."""
+    current = sha256_file(wd.preregistration_file)
+    if _run_stamp(wd, split) != current:
+        path = wd.run_stamp_file(split)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(current + "\n", encoding="utf-8")
+
+
+def _other_prompt(split: str, folder: Path, stale: list[Path], prompt: str) -> Refused:
+    """Refusal for finished logs of a frozen split whose run used another prompt."""
+    return Refused(f"{len(stale)} fertige Läufe in {folder} entstanden mit einem anderen Prompt (etwa "
+                   f"{stale[0].relative_to(folder)}: {logged_prompt(stale[0])}, erwartet {prompt}). Auf {split} wird "
+                   f"kein fertiger Lauf wiederholt; nach einem neuen Freeze starten alle Läufe von vorn: "
+                   f"{_set_aside(folder, 'alt')}")
+
+
+def _set_aside(folder: Path, tag: str) -> str:
+    return f"den Ordner beiseitelegen, etwa `mv {folder} {folder}-{tag}`, dann neu starten."
 
 
 def _frozen(frozen: dict[str, str], key: str) -> str:
@@ -731,11 +831,16 @@ def _g0(records: dict[str, list[dict]], hard: dict[str, bool], primary: str) -> 
     return g0_decision(k4, k1, k3, mask), basis
 
 
-def _report_meta(wd: Workdir, splits: list[str], frozen: dict[str, str], records: dict[str, list[dict]],
-                 basis: str) -> dict[str, str]:
-    """Metadata of the report: the preregistration (without one, the current commit and prompt hash), the split
-    hashes, the G0 basis and the sources of the K1 maps."""
-    meta = dict(frozen) or {"git_commit": _current_commit(), "prompt_sha256": prompt_hash()}
+def _report_meta(wd: Workdir, splits: list[str], frozen: dict[str, str], prompt: str, records: dict[str, list[dict]],
+                 basis: str, stale: Counter[str]) -> dict[str, str]:
+    """Metadata of the report: the preregistration (without one, the current commit), prompt (the hash of the prompt
+    that the evaluated runs used), the split hashes, the G0 basis, the sources of the K1 maps and the logs of
+    another prompt that were left out."""
+    meta = dict(frozen) or {"git_commit": _current_commit()}
+    meta["prompt_sha256"] = prompt
+    if stale:
+        meta["stale_logs"] = (", ".join(f"{c} {n}" for c, n in sorted(stale.items()))
+                              + " (anderer Prompt, nicht ausgewertet; `liniennetz run` startet sie neu)")
     for split in splits:
         meta.setdefault(f"{split}_sha256", sha256_file(wd.tasks_file(split)))
     meta |= {"splits": "+".join(splits), "g0_basis": basis}

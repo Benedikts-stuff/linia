@@ -65,6 +65,7 @@ from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from liniennetz import cli, pipeline
 from liniennetz.data.tasks import save_tasks_jsonl
+from liniennetz.harness import agent
 from liniennetz.harness.agent import RunResult, prompt_hash
 from liniennetz.harness.log import RunLogger
 from liniennetz.maps.aider_map import aider_scores, pagerank_scores
@@ -120,12 +121,13 @@ class Server:
     """Stand-in for llama-server on a free port of 127.0.0.1.
 
     GET /health answers health and GET /props props; POST /tokenize counts one token per word. A chat request with
-    only the tool suche gets a call of suche, one with other tools a call of antworte with answer; without tools a K3
-    selection prompt gets the offered ids as JSON list, any other prompt one sentence. Other paths answer 404.
+    only the tool suche gets a call of suche (or probe, a status and body), one with other tools a call of antworte
+    with answer; without tools a K3 selection prompt gets the offered ids as JSON list, any other prompt one
+    sentence. Other paths answer 404.
     """
 
-    def __init__(self, health=(200, {"status": "ok"}), answer=("apply_discount",)):
-        self.health, self.answer, self.chats = health, list(answer), 0
+    def __init__(self, health=(200, {"status": "ok"}), answer=("apply_discount",), probe=None):
+        self.health, self.answer, self.probe, self.chats = health, list(answer), probe, 0
         self.props = {"build_info": "b5000-abc123", "model_path": "/m/qwen4.gguf"}
         stub = self
 
@@ -153,7 +155,7 @@ class Server:
         tools = [tool["function"]["name"] for tool in body.get("tools", [])]
         prompt = body["messages"][-1]["content"]
         if tools == ["suche"]:
-            return 200, completion("suche", {"text": "compute_total"})
+            return self.probe or (200, completion("suche", {"text": "compute_total"}))
         if tools:
             return 200, completion("antworte", {"funktionen": self.answer, "begruendung": ["weil"] * len(self.answer)})
         if "JSON-Liste" in prompt:
@@ -216,6 +218,33 @@ def test_run_condition_restarts_unfinished_logs_and_keeps_the_order_with_workers
     kinds = [json.loads(line)["kind"] for line in (tmp_path / "K0" / "t2.jsonl").read_text().splitlines()]
     assert kinds.count("start") == 1 and kinds[-1] == "result"
     assert run_condition("K0", tasks, ctx, FakeLLM([]), tmp_path, words, limit=2) == recs[:2]
+
+def edit_prompt(tmp_path, monkeypatch):
+    """Dev pilot: the system prompt changes (one more sentence in its general part)."""
+    edited = tmp_path / "system.md"
+    edited.write_text("Lies das Issue genau.\n" + agent._PROMPT_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(agent, "_PROMPT_FILE", edited)
+
+def test_run_condition_runs_a_log_of_another_prompt_again(tmp_path, monkeypatch):
+    task = Task("t1", "o/shop", "c", ISSUE, "")
+    answer = reply_tool("antworte", {"funktionen": ["apply_discount"]})
+    log = tmp_path / "K4" / "t1.jsonl"
+    run_condition("K4", [task], context(), FakeLLM([answer]), tmp_path, words)
+    old = pipeline.logged_prompt(log)
+    edit_prompt(tmp_path, monkeypatch)
+    llm = FakeLLM([answer])
+    assert run_condition("K4", [task], context(), llm, tmp_path, words)[0]["status"] == "ok" and len(llm.calls) == 1
+    assert pipeline.logged_prompt(log) == prompt_hash() != old
+    assert run_condition("K4", [task], context(), FakeLLM([]), tmp_path, words)[0]["status"] == "ok"  # kept now
+
+def test_probe_tools_counts_a_failed_call_as_invalid():
+    assert probe_tools(FakeLLM([RuntimeError("HTTP 500"), reply_tool("suche", {"text": "x"})]), n=2) == (1, 2)
+    errors = []
+    llm = FakeLLM([reply_tool("suche", {"text": "x"}), RuntimeError("HTTP 500"), RuntimeError("HTTP 400")])
+    assert probe_tools(llm, n=3, errors=errors) == (1, 3)
+    assert errors == ["RuntimeError: HTTP 500", "RuntimeError: HTTP 400"]
+    with pytest.raises(ServerDown):
+        probe_tools(FakeLLM([ServerDown("weg")]), n=2)
 
 def test_evaluate_run_scores_only_ok_runs():
     ctx = context()["t1"]
@@ -333,6 +362,12 @@ def workdir_with_tasks(root, splits=("dev", "test", "reserve_a", "reserve_b")):
         save_tasks_jsonl([Task(f"{split}-1", "o/shop", "c" * 40, ISSUE, "")], wd.tasks_file(split))
     return wd
 
+def test_probe_tools_survives_server_errors_and_names_the_first(server, capsys):
+    stub = server(probe=(500, {"error": {"message": "Failed to parse tool call", "type": "server_error"}}))
+    assert main(["--server", stub.url, "probe-tools"]) == 0  # the real client: HTTP 500 is no ServerDown
+    out = capsys.readouterr().out
+    assert "0 von 20" in out and "Fehlgeschlagene Anfragen: 20 von 20" in out and "Failed to parse tool call" in out
+
 def test_run_on_the_test_split_needs_a_preregistration(tmp_path, capsys):
     wd = workdir_with_tasks(tmp_path / "work")
     assert main(["--work", str(wd.root), "run", "--split", "test", "--condition", "K1"]) == 1
@@ -348,6 +383,38 @@ def test_run_ends_with_exit_code_2_while_the_engine_is_not_loaded(tmp_path, serv
     assert capsys.readouterr().err == (f"{cli.SERVER_DOWN}\nEngine nicht geladen: `curl -X POST {stub.url}/load`\n")
     argv = ["--work", str(wd.root), "--server", closed_port_url(), "run", "--split", "dev", "--condition", "K0"]
     assert main(argv) == 2
+
+def runnable(tmp_path, iid):
+    """Work dir and cache in which run can take iid under K0 (no maps): graph, labels and a checked-out tree."""
+    wd = workdir_with_tasks(tmp_path / "work")
+    g = build_graph(FIX)
+    write_json(wd.graph_file(iid), g.to_json())
+    write_json(wd.labels_file(iid), label_task(iid, "o/shop", ISSUE, FIXES, g).to_json())
+    tree = tmp_path / "cache" / "trees" / f"o__shop@{'c' * 12}"
+    shutil.copytree(FIX, tree, ignore=shutil.ignore_patterns("__pycache__"))
+    (tree / ".liniennetz-ok").touch()  # checkout finds the tree without git
+    return wd, tmp_path / "cache"
+
+def test_run_on_dev_runs_logs_of_another_prompt_again_and_force_runs_all(tmp_path, monkeypatch, server, capsys):
+    wd, cache = runnable(tmp_path, "dev-1")
+    stub = server()
+    common = ["--work", str(wd.root), "--cache", str(cache), "--server", stub.url]
+    run, report = [*common, "run", "--split", "dev", "--condition", "K0"], [*common, "report", "--split", "dev"]
+    assert main(run) == 0 and main(run) == 0 and stub.chats == 1  # the second start keeps the finished log
+    edit_prompt(tmp_path, monkeypatch)  # runbook Step 8: the prompt changes
+    capsys.readouterr()
+    assert main(report) == 0
+    out = capsys.readouterr().out
+    assert "| K0 |" not in out and "- stale_logs: K0 1 (anderer Prompt" in out
+    assert f"- prompt_sha256: {prompt_hash()}" in out
+    assert main(run) == 0 and stub.chats == 2
+    assert "1 fertige Läufe entstanden mit einem anderen Prompt" in capsys.readouterr().out
+    assert pipeline.logged_prompt(wd.runs("dev") / "K0" / "dev-1.jsonl") == prompt_hash()
+    assert main(report) == 0
+    out = capsys.readouterr().out
+    assert "| K0 | 1 |" in out and "stale_logs" not in out
+    assert main([*run, "--force"]) == 0 and stub.chats == 3  # e.g. after a harness change, which the hash misses
+    assert "--force: 1 Protokolle gelöscht" in capsys.readouterr().out
 
 @pytest.fixture
 def frozen(tmp_path, monkeypatch, server):
@@ -428,6 +495,38 @@ def test_run_on_test_refuses_what_differs_from_the_freeze(frozen, capsys, change
     if change is edit_counter:
         assert f"{frozen['stub'].url}/tokenize" in err
 
+def test_run_on_test_never_repeats_a_finished_run(frozen, capsys):
+    argv = ["--work", "work", "--server", frozen["stub"].url, "run", "--split", "test", "--condition", "K0"]
+    assert main(argv) == 0
+    log = frozen["wd"].runs("test") / "K0" / "test-1.jsonl"
+    other = log.read_text().replace(prompt_hash(), "0" * 64, 1)  # as if another prompt had made it
+    log.write_text(other)
+    capsys.readouterr()
+    assert main(argv) == 1 and "1 fertige Läufe" in capsys.readouterr().err and log.read_text() == other
+    assert main(["--work", "work", "report", "--split", "test"]) == 1 and "anderen Prompt" in capsys.readouterr().err
+    assert main([*argv, "--force"]) == 1 and "--force gilt nur für dev" in capsys.readouterr().err
+    assert log.read_text() == other and frozen["stub"].chats == 1
+
+def test_run_on_test_refuses_the_logs_of_an_earlier_freeze(frozen, capsys):
+    argv = ["--work", "work", "--server", frozen["stub"].url, "run", "--split", "test", "--condition", "K0"]
+    assert main(argv) == 0
+    (frozen["repo"] / "code.py").write_text("x = 2\n")  # a harness fix: the prompt stays the same
+    commit_all(frozen["repo"], "Harness-Fix")
+    assert main([*frozen["args"], "--force"]) == 0  # frozen anew (runbook Step 11)
+    capsys.readouterr()
+    assert main(argv) == 1
+    err = capsys.readouterr().err
+    assert "gehören nicht zur aktuellen Vorregistrierung" in err and "`mv work/runs/test work/runs/test-" in err
+    assert main(["--work", "work", "report", "--split", "test"]) == 1
+    runs = frozen["wd"].runs("test")
+    runs.rename(runs.with_name("test-alt"))  # as the message says: all runs start over
+    assert main(argv) == 0 and frozen["stub"].chats == 2
+
+def stamp(wd, *splits):
+    """Marks the logs of splits as made under the current preregistration, as run does."""
+    for split in splits:
+        wd.run_stamp_file(split).write_text(sha256_file(wd.preregistration_file))
+
 def test_report_on_a_work_dir_with_finished_logs(tmp_path, capsys):
     wd, cache = Workdir(tmp_path / "work"), tmp_path / "cache"
     g = build_graph(FIX)
@@ -449,9 +548,12 @@ def test_report_on_a_work_dir_with_finished_logs(tmp_path, capsys):
             split = "reserve_a" if iid == "t5" else "test"
             answer = ("apply_discount",) if iid in ids else ("save_order",)
             result = RunResult(iid, condition, answer, "ok", 2, 100, 10, 0, 1.0)
-            RunLogger(wd.runs(split) / condition / f"{iid}.jsonl").event("result", **result.to_json())
+            logger = RunLogger(wd.runs(split) / condition / f"{iid}.jsonl")
+            logger.event("start", instance_id=iid, condition=condition, prompt_sha256=prompt_hash())
+            logger.event("result", **result.to_json())
     RunLogger(wd.runs("test") / "K0" / "t1.jsonl").event("start", instance_id="t1", condition="K0")  # unfinished
     wd.preregistration_file.write_text(preregistration_text({"git_commit": "abc", "primary": "all"}))
+    stamp(wd, "test", "reserve_a")
     assert main(["--work", str(wd.root), "--cache", str(cache), "report", "--split", "test"]) == 0
     md = (wd.root / "report.md").read_text()
     assert capsys.readouterr().out == md
@@ -463,6 +565,7 @@ def test_report_on_a_work_dir_with_finished_logs(tmp_path, capsys):
     md = (wd.root / "report.md").read_text()
     assert "| K1 | 5 | 40.0 |" in md and "- splits: test+reserve_a" in md
     wd.preregistration_file.write_text(preregistration_text({"git_commit": "abc", "primary": "hard"}))
+    stamp(wd, "test", "reserve_a")
     assert main(["--work", str(wd.root), "--cache", str(cache), "report", "--split", "test"]) == 0
     md = (wd.root / "report.md").read_text()
     assert "- g0_basis: 4 gemeinsame Aufgaben von K1, K3 und K4, nur schwere Fälle" in md

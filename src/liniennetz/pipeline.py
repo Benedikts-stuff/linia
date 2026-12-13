@@ -27,7 +27,7 @@ from liniennetz.eval.answer import canonical_list
 from liniennetz.eval.metrics import acc_at_k, file_acc_at_k
 from liniennetz.graph.build import build_graph
 from liniennetz.graph.model import CodeGraph
-from liniennetz.harness.agent import RunConfig, RunResult, run_task
+from liniennetz.harness.agent import RunConfig, RunResult, prompt_hash, run_task
 from liniennetz.harness.llm import (LLMClient, LLMReply, OpenAIClient, ServerDown, TextToolAdapter,
                                     llama_token_counter)
 from liniennetz.harness.log import RunLogger
@@ -85,17 +85,19 @@ def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext]
                   marker: Callable[[], str | None] | None = None) -> list[dict]:
     """Evaluated records of condition on the first limit tasks (all without limit), in the order of tasks.
 
-    Logs go to outdir/<condition>/<instance_id>.jsonl. Unfinished logs of these tasks are deleted first, so after any
-    abort they start afresh; a finished log gives its result without a new run. ServerDown deletes the log of its
-    task and passes on; with workers > 1 (threads) the tasks not yet started are cancelled. With marker, marker() is
-    read before and after each run: two values that are not None and differ mean that the engine restarted during
-    the task, which counts as ServerDown.
+    Logs go to outdir/<condition>/<instance_id>.jsonl. A log of these tasks is kept only if it is finished and its
+    run used the current prompt (prompt_sha256 of its start event equals prompt_hash()); any other is deleted first,
+    so after an abort or a prompt change the task starts afresh, while a kept log gives its result without a new run.
+    ServerDown deletes the log of its task and passes on; with workers > 1 (threads) the tasks not yet started are
+    cancelled. With marker, marker() is read before and after each run: two values that are not None and differ mean
+    that the engine restarted during the task, which counts as ServerDown.
     """
     folder = outdir / condition
     chosen = tasks if limit is None else tasks[:limit]
+    prompt = prompt_hash()
     for task in chosen:
         log = folder / f"{task.instance_id}.jsonl"
-        if log.exists() and not RunLogger.finished(log):
+        if log.exists() and not (RunLogger.finished(log) and logged_prompt(log) == prompt):
             log.unlink()
 
     def one(task: Task) -> dict:
@@ -144,6 +146,22 @@ def logged_result(log: Path) -> RunResult:
     raise ValueError(f"{log} enthält kein Ergebnis.")
 
 
+def logged_prompt(log: Path) -> str | None:
+    """prompt_sha256 of the start event that opens log (run_task writes it first); None without one."""
+    with log.open(encoding="utf-8", errors="replace") as f:
+        first = f.readline()
+    try:
+        event = json.loads(first)
+    except json.JSONDecodeError:
+        return None
+    return event.get("prompt_sha256") if isinstance(event, dict) and event.get("kind") == "start" else None
+
+
+def stale_logs(logs: Iterable[Path], prompt: str) -> list[Path]:
+    """The finished logs among logs whose run used another prompt than the one with hash prompt."""
+    return [log for log in logs if log.exists() and logged_prompt(log) != prompt and RunLogger.finished(log)]
+
+
 def round_robin(tasks: list[Task]) -> list[Task]:
     """tasks in turns over the repos: the first task of each repo, repos alphabetically, then the second, …
 
@@ -166,14 +184,28 @@ def load_context(wd: Workdir, cache: Path, task: Task, kinds: Iterable[str]) -> 
 # --- server -------------------------------------------------------------------------------------------------------
 
 
-def probe_tools(llm: LLMClient, n: int = 20) -> tuple[int, int]:
+def probe_tools(llm: LLMClient, n: int = 20, errors: list[str] | None = None) -> tuple[int, int]:
     """Valid and total answers to n times the fixed request to call suche, with only suche's schema offered.
 
-    Valid is exactly one call of suche whose arguments are a JSON object with the key text.
+    Valid is exactly one call of suche whose arguments are a JSON object with the key text. As in the agent loop, a
+    failed call (such as an HTTP 400 or 500 of a server that cannot handle the tool format) is no crash but an
+    invalid answer, whose error text is appended to errors if given; ServerDown passes on.
     """
     tools = [_tool_schema(_PROBE_TOOL)]
     messages = [{"role": "user", "content": _PROBE_REQUEST}]
-    return sum(_valid_probe(llm.chat(messages, tools=tools)) for _ in range(n)), n
+    valid = 0
+    for _ in range(n):
+        try:
+            reply = llm.chat(messages, tools=tools)
+        except ServerDown:
+            raise
+        except Exception as error:
+            if errors is not None:
+                errors.append(f"{type(error).__name__}: {error}")
+            continue
+        if _valid_probe(reply):
+            valid += 1
+    return valid, n
 
 
 def _tool_schema(name: str) -> dict:
@@ -410,6 +442,10 @@ class Workdir:
 
     def runs(self, split: str) -> Path:
         return self.root / "runs" / split
+
+    def run_stamp_file(self, split: str) -> Path:
+        """SHA-256 of the preregistration under which the logs of a frozen split were made."""
+        return self.runs(split) / "preregistration.sha256"
 
     @property
     def preregistration_file(self) -> Path:
