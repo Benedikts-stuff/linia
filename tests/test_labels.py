@@ -1,7 +1,8 @@
-from liniennetz.graph.build import build_graph
-from liniennetz.labels.anchors import distance, extract_mentions, find_anchors, is_hard
+from liniennetz.graph.build import build_graph, index_source
+from liniennetz.graph.model import CodeGraph
+from liniennetz.labels.anchors import distance, extract_mentions, find_anchors, is_hard, path_distance
 from liniennetz.labels.routes import label_task, shortest_route
-from tests.helpers import FIX, FIXDIR
+from tests.helpers import FIX, FIXDIR, ROUNDTRIP, graph_of
 
 import json
 from liniennetz.labels.routes import TaskLabels
@@ -39,14 +40,7 @@ def test_label_task_from_fixture_issues():
 
 # Beyond the plan's tests: TaskLabels as JSON, traceback paths (absolute, Windows, installed src
 # layout), test functions and ambiguous names, and the search rules (forward first, deterministic
-# ties, an anchor that is a fix function, no connection).
-
-def graph_of(root, files):
-    for rel, content in files.items():
-        path = root / rel
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content, encoding="utf-8")
-    return build_graph(root)
+# ties, an anchor that is a fix function, no connection, no step through a test function).
 
 def test_task_labels_json_round_trip():
     fixes = {"shop/repo.py::save_order", "shop/pricing.py::apply_discount"}
@@ -112,3 +106,49 @@ def test_anchor_on_a_fix_function_and_no_connection(tmp_path):
     for fixes in ({"m.py::lone"}, {"x.py::gone", "m.py::gone"}):  # unconnected, and not in the graph
         assert distance(apart, ["m.py::a"], fixes) is None
         assert shortest_route(apart, ["m.py::a"], fixes) == sorted(fixes)
+
+def test_a_test_function_never_connects_an_anchor_and_a_fix_function(tmp_path):
+    # Ruling 22: test_roundtrip calls export and parse, but neither pass of the search steps through it.
+    g = graph_of(tmp_path, ROUNDTRIP)
+    lab = label_task("t1", "o/pkg", "Calling `export` writes garbage.", {"pkg/other.py::parse"}, g)
+    assert (lab.anchors, lab.distance, lab.hard, lab.route) == (
+        ("pkg/api.py::export",), None, True, ("pkg/other.py::parse",))
+    assert shortest_route(g, ["pkg/api.py::export"], {"pkg/api.py::render"}) == [
+        "pkg/api.py::export", "pkg/api.py::render"]
+    # A fix function that is a test function is never reached, although it calls the anchor.
+    test_fix = {"tests/test_roundtrip.py::test_roundtrip"}
+    assert distance(g, ["pkg/api.py::export"], test_fix) is None
+    assert shortest_route(g, ["pkg/api.py::export"], test_fix) == sorted(test_fix)
+    # The forward pass does not step through one either, e.g. along an edge from code into a test (Jedi may draw it).
+    nodes = index_source("m.py", "def a():\n    pass\n\ndef f():\n    pass\n")
+    nodes |= index_source("tests/util.py", "def t():\n    pass\n")
+    forward = CodeGraph(nodes, {"m.py::a": {"tests/util.py::t"}, "tests/util.py::t": {"m.py::f"}})
+    assert distance(forward, ["m.py::a"], {"m.py::f"}) is None
+
+def test_path_distance_and_labels_with_anchors_but_no_connection(tmp_path):
+    assert (path_distance(None), path_distance(["m.py::a"]), path_distance(["m.py::a", "m.py::b"])) == (None, 0, 1)
+    # label_task follows distance and shortest_route: anchors, but none of three fix functions is connected.
+    apart = graph_of(tmp_path, {"m.py": "def a():\n    b()\n\ndef b():\n    pass\n\ndef lone():\n    pass\n"})
+    fixes = {"m.py::lone", "x.py::gone", "a.py::gone"}
+    lab = label_task("t1", "o/m", "`a` fails.", fixes, apart)
+    assert (lab.anchors, lab.distance, lab.hard, lab.route) == (
+        ("m.py::a",), None, True, ("a.py::gone", "m.py::lone", "x.py::gone"))
+    assert lab.route == tuple(shortest_route(apart, ["m.py::a"], fixes))
+
+def test_a_dotted_mention_without_a_fit_is_retried_with_its_suffixes(tmp_path):
+    # Ruling 31: suffixes of at least two parts, longest first; the first that fits one non-test function counts.
+    g = graph_of(tmp_path, {
+        "pandas/core/frame.py": "class DataFrame:\n    def merge(self, right):\n        pass\n",
+        "pandas/core/series.py": "class Series:\n    def merge(self, right):\n        pass\n",
+        "pandas/core/array.py": "def array(data):\n    pass\n",
+        "pandas/tests/test_merge.py": "class DataFrame:\n    def merge(self, right):\n        pass\n"})
+    text = ("`pandas.DataFrame.merge` fails, so does df.merge(other) and np.array(x). The `array` helper "
+            "works; see `DataFrame.merge`.")
+    assert find_anchors(text, g) == ["pandas/core/frame.py::DataFrame.merge", "pandas/core/array.py::array"]
+    assert find_anchors("pandas.core.frame.DataFrame.merge(right) fails.", g) == [
+        "pandas/core/frame.py::DataFrame.merge"]
+    # A dotted name of two parts is never cut down to one: np.array stays without anchor next to array().
+    assert find_anchors("np.array(x) breaks.", g) == []
+    # A file::name mention keeps its rule.
+    assert find_anchors('  File "/x/pandas/core/frame.py", line 2, in merge\n', g) == [
+        "pandas/core/frame.py::DataFrame.merge"]

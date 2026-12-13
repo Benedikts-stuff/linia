@@ -1,8 +1,8 @@
 from liniennetz.graph.build import build_graph
 from liniennetz.labels.routes import TaskLabels
 from liniennetz.maps.model import build_map
-from liniennetz.maps.oracle import coverage, oracle_scores
-from tests.helpers import FIX, words
+from liniennetz.maps.oracle import coverage, covered_fixes, oracle_scores
+from tests.helpers import FIX, ROUNDTRIP, graph_of, words
 
 def lab(tid, fixes, route, repo="o/r"):
     return TaskLabels(tid, repo, (), frozenset(fixes), tuple(route), None, True)
@@ -47,8 +47,8 @@ def test_coverage_radius():
 
 # Beyond the plan's tests: each pool rule on its own (the target's id; allowed_ids that are empty or
 # name left-out tasks), scaling after the strict removal, no counted node, and coverage at the radius
-# against call direction, with several fix functions, at radius 0, without stations and for a fix
-# function outside the graph.
+# against call direction, with several fix functions, at radius 0, without stations, for a fix
+# function outside the graph and without steps through test functions.
 
 def test_a_pool_entry_with_the_targets_id_is_left_out():
     target = lab("t", {"x.py::z"}, [])
@@ -101,6 +101,15 @@ def test_coverage_needs_every_fix_function():
     assert coverage(m, g, {"shop/service.py::OrderService.place", "shop/pricing.py::compute_total"})
     assert not coverage(m, g, {"shop/service.py::OrderService.place", "shop/pricing.py::apply_discount"})
 
+def test_covered_fixes_names_each_covered_fix_function():
+    # Ruling 34: the share of fix functions comes next to the share of tasks.
+    g = build_graph(FIX)
+    m = build_map("K4", {"shop/api.py::create_order": 1.0}, g, words, budget=10_000)
+    fixes = {"shop/service.py::OrderService.place", "shop/pricing.py::apply_discount", "shop/broken.py::oops"}
+    assert covered_fixes(m, g, fixes) == {"shop/service.py::OrderService.place"}
+    assert covered_fixes(m, g, fixes, radius=3) == {
+        "shop/service.py::OrderService.place", "shop/pricing.py::apply_discount"}
+
 def test_a_station_covers_itself_at_radius_zero():
     g = build_graph(FIX)
     m = build_map("K4", {"shop/api.py::create_order": 1.0}, g, words, budget=10_000)
@@ -113,3 +122,12 @@ def test_no_stations_or_a_fix_function_outside_the_graph_are_not_covered():
     m = build_map("K4", {"shop/api.py::create_order": 1.0}, g, words, budget=10_000)
     # shop/broken.py does not parse, so oops is no node of the graph.
     assert not coverage(m, g, {"shop/broken.py::oops"}, radius=10)
+
+def test_a_test_function_never_connects_a_station_and_a_fix_function(tmp_path):
+    # Ruling 22: test_roundtrip calls the station export and parse, but the ball never steps through it.
+    g = graph_of(tmp_path, ROUNDTRIP)
+    m = build_map("K4", {"pkg/api.py::export": 1.0}, g, words, budget=10_000)
+    assert coverage(m, g, {"pkg/api.py::render"})
+    assert not coverage(m, g, {"pkg/other.py::parse"})
+    # A fix function that is a test function is never covered, although it calls the station.
+    assert not coverage(m, g, {"tests/test_roundtrip.py::test_roundtrip"})

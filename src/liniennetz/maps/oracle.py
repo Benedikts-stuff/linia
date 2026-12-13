@@ -33,13 +33,20 @@ def oracle_scores(target: TaskLabels, pool: list[TaskLabels], strict: bool = Fal
 
 
 def coverage(m: StationMap, graph: CodeGraph, fixes: set[str], radius: int = COVERAGE_RADIUS) -> bool:
-    """Whether every fix function lies at most radius call edges from a station, ignoring call direction.
+    """Whether the map covers every fix function (see covered_fixes)."""
+    return covered_fixes(m, graph, fixes, radius) == set(fixes)
 
-    graph is the graph the map was built on. The search walks the whole Straßennetz, test functions
-    included; a fix function that is not a node of graph is never covered.
+
+def covered_fixes(m: StationMap, graph: CodeGraph, fixes: set[str],
+                  radius: int = COVERAGE_RADIUS) -> set[str]:
+    """The fix functions that lie at most radius call edges from a station, ignoring call direction.
+
+    graph is the graph the map was built on. The search steps only between non-test functions
+    (CodeGraph.non_test_neighbours, Ruling 22): a test that calls a station and a fix function does
+    not connect them. A fix function that is a test function or not a node of graph is never covered.
     """
     stations = {s.node_id for s in m.stations}
-    return all(not _ball(graph, fix, radius).isdisjoint(stations) for fix in fixes)
+    return {fix for fix in fixes if not _ball(graph, fix, radius).isdisjoint(stations)}
 
 
 def _may_feed(task: TaskLabels, target: TaskLabels, allowed_ids: set[str] | None) -> bool:
@@ -49,9 +56,9 @@ def _may_feed(task: TaskLabels, target: TaskLabels, allowed_ids: set[str] | None
 
 
 def _ball(graph: CodeGraph, start: str, radius: int) -> set[str]:
-    """Nodes at most radius call edges from start, ignoring the direction of the calls."""
+    """Nodes at most radius call edges from start, ignoring call direction; steps skip test functions."""
     ball, frontier = {start}, {start}
     for _ in range(radius):
-        frontier = {n for node in frontier for n in graph.callees(node) | graph.callers(node)} - ball
+        frontier = {n for node in frontier for n in graph.non_test_neighbours(node, undirected=True)} - ball
         ball |= frontier
     return ball

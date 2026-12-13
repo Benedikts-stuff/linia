@@ -276,6 +276,94 @@ def test_a_new_function_after_a_blank_line_is_not_a_fix_function():
     # ... and a blank line after the new def does not reopen it.
     assert fix_functions(NEW_FUNCTION_AROUND_A_BLANK_LINE, {"checks.py": CHECKS}) == set()
 
+# Ruling 33: comment-only lines, like blank lines, neither open nor close F. Python ignores them for block
+# structure, so a comment at column 0 inside a body, or one after F's last statement, does not end F.
+
+ADDED_COMMENT_AT_COLUMN_0 = """\
+diff --git a/checks.py b/checks.py
+--- a/checks.py
++++ b/checks.py
+@@ -1,6 +1,9 @@
+ def validate(x):
+     if x < 0:
+         raise ValueError("negative")
++# Check the upper bound as well.
++    if x > 100:
++        raise ValueError("too large")
+\x20
+\x20
+ def other():
+"""
+
+CONFIG_WITH_COMMENT = """\
+class Config:
+    def __init__(self, path):
+        self.path = path
+        self.values = {}
+        # values are filled lazily
+
+    def get(self, key):
+        return self.values[key]
+"""
+
+AFTER_A_TRAILING_COMMENT = """\
+diff --git a/conf.py b/conf.py
+--- a/conf.py
++++ b/conf.py
+@@ -3,6 +3,8 @@ class Config:
+         self.path = path
+         self.values = {}
+         # values are filled lazily
++        if path.endswith(".toml"):
++            self.load_toml()
+\x20
+     def get(self, key):
+         return self.values[key]
+"""
+
+# The same block in place of the trailing comment: a removed comment-only line does not close F either.
+FOR_A_TRAILING_COMMENT = """\
+diff --git a/conf.py b/conf.py
+--- a/conf.py
++++ b/conf.py
+@@ -2,7 +2,8 @@ class Config:
+     def __init__(self, path):
+         self.path = path
+         self.values = {}
+-        # values are filled lazily
++        if path.endswith(".toml"):
++            self.load_toml()
+\x20
+     def get(self, key):
+         return self.values[key]
+"""
+
+COMMENTED_NEW_FUNCTION = """\
+diff --git a/checks.py b/checks.py
+--- a/checks.py
++++ b/checks.py
+@@ -1,6 +1,9 @@
+ def validate(x):
+     if x < 0:
+         raise ValueError("negative")
++# Codes are upper case.
++def normalize(code):
++    return code.upper()
+\x20
+\x20
+ def other():
+"""
+
+def test_an_added_comment_at_column_0_does_not_close_the_function():
+    assert fix_functions(ADDED_COMMENT_AT_COLUMN_0, {"checks.py": CHECKS}) == {"checks.py::validate"}
+
+def test_lines_appended_after_a_trailing_comment_count_for_the_function():
+    for diff in (AFTER_A_TRAILING_COMMENT, FOR_A_TRAILING_COMMENT):
+        assert fix_functions(diff, {"conf.py": CONFIG_WITH_COMMENT}) == {"conf.py::Config.__init__"}
+
+def test_a_comment_before_a_new_function_does_not_make_it_a_fix_function():
+    assert fix_functions(COMMENTED_NEW_FUNCTION, {"checks.py": CHECKS}) == set()
+
 def test_eligible_means_one_to_five_fix_functions():
     assert [eligible({f"f{j}" for j in range(k)}) for k in (0, 1, 5, 6)] == [False, True, True, False]
 

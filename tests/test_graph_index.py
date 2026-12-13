@@ -140,6 +140,20 @@ def test_lookups():
     assert g.node_at("m.py", 6).id == "m.py::B.run"
     assert g.node_at("m.py", 4) is g.node_at("other.py", 6) is None
 
+def test_non_test_neighbours_leave_out_test_functions():
+    # Ruling 22: the route search and the coverage ball step only between non-test functions.
+    nodes = index_source("m.py", "def a():\n    b()\n\ndef b():\n    pass\n\ndef c():\n    pass\n")
+    nodes |= index_source("tests/test_m.py", "def test_a():\n    a()\n    c()\n")
+    g = CodeGraph(nodes, {"m.py::a": {"m.py::b"}, "tests/test_m.py::test_a": {"m.py::a", "m.py::c"}})
+    assert g.non_test_neighbours("m.py::a") == {"m.py::b"}
+    assert g.non_test_neighbours("m.py::b") == set()
+    assert g.non_test_neighbours("m.py::b", undirected=True) == {"m.py::a"}
+    assert g.non_test_neighbours("m.py::a", undirected=True) == {"m.py::b"}  # without its caller test_a
+    assert g.non_test_neighbours("m.py::c", undirected=True) == set()
+    # A test function has no neighbours, so a search never leaves one either.
+    assert g.non_test_neighbours("tests/test_m.py::test_a", undirected=True) == set()
+    assert g.non_test_neighbours("unknown", undirected=True) == set()
+
 def test_to_json_sorts_nodes_and_edge_lists():
     nodes, skipped = index_functions(FIX)
     test_id = "tests/test_api.py::test_create_order"

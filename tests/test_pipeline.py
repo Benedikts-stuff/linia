@@ -685,3 +685,32 @@ def test_runbook_commands_on_the_fixture_repo(tmp_path, monkeypatch, server, cap
     assert code == 0 and "| K4 | 2 |" in out and "| K0 | 2 |" in out and "- k1_source: pagerank 2" in out
     code, out = run("check-determinism", "--n", "2")
     assert code == 0 and "Übereinstimmung von K0 auf 2 Dev-Aufgaben: 1.00" in out
+
+def test_coverage_gives_the_share_of_tasks_and_of_fix_functions(tmp_path, server, capsys):
+    # Ruling 34: the share of tasks whose fix functions are all covered stays first; the share of fix functions follows.
+    cache, (commit,) = make_mirror(tmp_path)
+    wd, task, g = Workdir(tmp_path / "work"), Task("dev-1", "o/shop", commit, ISSUE, ""), build_graph(FIX)
+    wd.root.mkdir()
+    for split in ("dev", "test", "reserve_a"):
+        save_tasks_jsonl([task] if split == "dev" else [], wd.tasks_file(split))
+    save_tasks_jsonl([task], wd.pool_file)
+    fixes = {"shop/service.py::OrderService.place", "shop/pricing.py::apply_discount"}  # 1 and 3 edges away
+    write_json(wd.graph_file("dev-1"), g.to_json())
+    write_json(wd.labels_file("dev-1"), label_task("dev-1", "o/shop", ISSUE, fixes, g).to_json())
+    pipeline.write_jsonl(wd.pool_labels_file("dev-1"), [])
+    write_json(wd.map_file("K4", "dev-1"), build_map("K4", {"shop/api.py::create_order": 1.0}, g, words).to_json())
+    argv = ["--work", str(wd.root), "--cache", str(cache), "--server", server().url, "coverage"]
+    assert main(argv) == 0
+    saved = pipeline.read_json(wd.root / "coverage.json")
+    assert saved["summary"]["K4"] == {"tasks": 1, "covered": 0, "share": 0.0, "fixes": 2, "covered_fixes": 1,
+                                      "fix_share": 0.5}
+    assert saved["summary"]["K1"] == {"tasks": 0, "covered": 0, "share": None, "fixes": 0, "covered_fixes": 0,
+                                      "fix_share": None}
+    assert saved["tasks"]["dev-1"]["K4"] == {"covered": False, "fixes": 2, "covered_fixes": 1}
+    out = capsys.readouterr().out
+    assert "| K4 | 1 | 0 | 0.0 | 2 | 1 | 50.0 |" in out and "| K1 | 0 | 0 | – | 0 | 0 | – |" in out
+    # A summary saved before Ruling 34 still prints, without the share of fix functions.
+    write_json(wd.root / "coverage.json", {"summary": {"K4": {"tasks": 4, "covered": 3, "share": 0.75}}, "tasks": {}})
+    assert main(argv) == 0
+    out = capsys.readouterr().out
+    assert out.startswith("Abdeckung liegt schon vor") and "| K4 | 4 | 3 | 75.0 | – | – | – |" in out

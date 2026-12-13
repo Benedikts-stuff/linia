@@ -189,7 +189,7 @@ def cmd_maps(args: argparse.Namespace) -> int:
 
 
 def cmd_coverage(args: argparse.Namespace) -> int:
-    """Offline-Vortest: share of the tasks whose fix functions each kind of map covers."""
+    """Offline-Vortest: share of the tasks whose fix functions each kind of map covers, then of the fix functions."""
     wd = Workdir(args.work)
     path = wd.root / "coverage.json"
     if path.exists() and not args.force:
@@ -207,11 +207,8 @@ def cmd_coverage(args: argparse.Namespace) -> int:
                    if p.repo == task.repo and times[p.instance_id] < times[task.instance_id]}
         rows[task.instance_id] = coverage_of_task(task, wd, count, earlier)
         _progress("coverage", done, len(tasks))
-    summary = {}
-    for kind in (*MAP_KINDS, PAST_MAP):
-        flags = [row[kind] for row in rows.values() if kind in row]
-        share = sum(flags) / len(flags) if flags else None
-        summary[kind] = {"tasks": len(flags), "covered": sum(flags), "share": share}
+    summary = {kind: _coverage_summary([row[kind] for row in rows.values() if kind in row])
+               for kind in (*MAP_KINDS, PAST_MAP)}
     write_json(path, {"summary": summary, "tasks": rows})
     _print_coverage(summary)
     return 0
@@ -760,10 +757,24 @@ def _use_jedi_cache(cache: Path) -> None:
     jedi.settings.cache_directory = str((cache / "jedi").resolve())
 
 
+def _coverage_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """Tasks whose fix functions are all covered (the main number) and covered fix functions, each with its share."""
+    tasks, covered = len(records), sum(record["covered"] for record in records)
+    fixes, covered_fixes = (sum(record[key] for record in records) for key in ("fixes", "covered_fixes"))
+    return {"tasks": tasks, "covered": covered, "share": covered / tasks if tasks else None,
+            "fixes": fixes, "covered_fixes": covered_fixes, "fix_share": covered_fixes / fixes if fixes else None}
+
+
 def _print_coverage(summary: dict[str, dict[str, Any]]) -> None:
-    print(_table(["Karte", "Aufgaben", "abgedeckt", "Anteil (%)"],
-                 [[kind, str(s["tasks"]), str(s["covered"]), _percent(s["covered"], s["tasks"], sign=False)]
-                  for kind, s in summary.items()]))
+    """The share of tasks first (Ruling 34), then that of fix functions: "–" if the summary predates the ruling."""
+    rows = []
+    for kind, s in summary.items():
+        by_task = [str(s["tasks"]), str(s["covered"]), _percent(s["covered"], s["tasks"], sign=False)]
+        by_fix = (["–"] * 3 if "fixes" not in s
+                  else [str(s["fixes"]), str(s["covered_fixes"]), _percent(s["covered_fixes"], s["fixes"], sign=False)])
+        rows.append([kind, *by_task, *by_fix])
+    print(_table(["Karte", "Aufgaben", "abgedeckt", "Anteil (%)", "Fix-Funktionen", "davon abgedeckt",
+                  "Anteil Fix-Funktionen (%)"], rows))
 
 
 def _members(split: str, tasks: list[Task], conditions: Sequence[str]) -> dict[str, set[str]]:

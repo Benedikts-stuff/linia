@@ -6,6 +6,23 @@ FIX = FIXDIR / "minirepo"
 def words(text: str) -> int:
     return len(text.split())
 
+def graph_of(root, files):
+    """Straßennetz of a repo written below root from files, {relative path: source}."""
+    from liniennetz.graph.build import build_graph
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+    return build_graph(root)
+
+# export and parse share no production call path; only the test function calls both.
+ROUNDTRIP = {
+    "pkg/api.py": "def export(data):\n    return render(data)\n\ndef render(data):\n    return str(data)\n",
+    "pkg/other.py": "def parse(text):\n    return text\n",
+    "tests/test_roundtrip.py": ("from pkg.api import export\nfrom pkg.other import parse\n\n"
+                                "def test_roundtrip():\n    assert parse(export(1)) == '1'\n"),
+}
+
 SCORES = {
     "shop/pricing.py::compute_total": 1.0,
     "shop/api.py::create_order": 0.9,

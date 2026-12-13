@@ -45,6 +45,19 @@ class CodeGraph:
     def callers(self, id: str) -> set[str]:
         return set(self._callers.get(id, ()))
 
+    def non_test_neighbours(self, id: str, undirected: bool = False) -> set[str]:
+        """Callees of id, with undirected also its callers, that are not test functions.
+
+        A test function has none. The route search and the coverage ball step only along these
+        (Ruling 22): a test function that calls two functions never connects them, and a search
+        never reaches a test function or leaves one.
+        """
+        node = self.nodes.get(id)
+        if node is None or node.is_test:
+            return set()
+        found = self.callees(id) | self.callers(id) if undirected else self.callees(id)
+        return {i for i in found if not self.nodes[i].is_test}
+
     def node_at(self, path: str, line: int) -> FunctionNode | None:
         """Innermost node of path whose lines include line."""
         hits = [n for n in self._nodes_by_path.get(path, ()) if n.start_line <= line <= n.end_line]

@@ -38,7 +38,7 @@ from liniennetz.labels.routes import TaskLabels, label_task
 from liniennetz.maps.aider_map import aider_scores, pagerank_scores, run_aider_map
 from liniennetz.maps.llm_map import LLMMapStats, llm_scores, summarize_files
 from liniennetz.maps.model import StationMap, build_map, choose_k
-from liniennetz.maps.oracle import coverage, oracle_scores
+from liniennetz.maps.oracle import covered_fixes, oracle_scores
 from liniennetz.maps.project import bucket_commits, project_scores, survival
 from liniennetz.tokens import TokenCounter
 
@@ -691,15 +691,18 @@ class _K3Repo:
         return checkout(self._url, commit, self._cache), self._wd.graph(self._task_at[commit].instance_id)
 
 
-def coverage_of_task(task: Task, wd: Workdir, count: TokenCounter, earlier: set[str]) -> dict[str, bool]:
-    """Whether the saved maps of task cover its fix functions, and the K4 map fed only by the pool tasks in earlier.
+def coverage_of_task(task: Task, wd: Workdir, count: TokenCounter, earlier: set[str]) -> dict[str, dict[str, Any]]:
+    """How the saved maps of task cover its fix functions, and the K4 map fed only by the pool tasks in earlier.
 
-    Map kinds without a saved map are left out; the K4 map from earlier tasks is built here, under the same budget.
+    Per map kind: covered (whether the map covers every fix function, as oracle.coverage), fixes (their number) and
+    covered_fixes (how many of them it covers, Ruling 34). Map kinds without a saved map are left out; the K4 map from
+    earlier tasks is built here, under the same budget.
     """
     iid = task.instance_id
     graph, target = wd.graph(iid), wd.labels(iid)
+    maps = {kind: wd.map(kind, iid) for kind in MAP_KINDS if wd.map_file(kind, iid).exists()}
+    maps[PAST_MAP] = build_map("K4", oracle_scores(target, wd.pool_labels(iid), allowed_ids=earlier), graph, count)
     fixes = set(target.fixes)
-    row = {kind: coverage(wd.map(kind, iid), graph, fixes) for kind in MAP_KINDS if wd.map_file(kind, iid).exists()}
-    past = build_map("K4", oracle_scores(target, wd.pool_labels(iid), allowed_ids=earlier), graph, count)
-    row[PAST_MAP] = coverage(past, graph, fixes)
-    return row
+    found = {kind: covered_fixes(m, graph, fixes) for kind, m in maps.items()}
+    return {kind: {"covered": covered == fixes, "fixes": len(fixes), "covered_fixes": len(covered)}
+            for kind, covered in found.items()}
