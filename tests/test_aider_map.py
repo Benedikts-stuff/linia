@@ -223,6 +223,11 @@ def test_run_aider_map_calls_aider_offline_and_leaves_the_tree_unchanged(tmp_pat
     [(command, kwargs)] = calls
     assert command[:4] == ["aider", "--show-repo-map", "--map-tokens", "6000"]
     assert {"--no-gitignore", "--no-check-update", "--no-show-model-warnings", "--no-analytics"} <= set(command)
+    # Pinned, or aider picks the model by the API keys and configuration it finds: the model's tokenizer
+    # counts the budget, and its context window decides whether aider multiplies it without chat files.
+    value_after = dict(zip(command, command[1:]))
+    assert value_after["--model"] == "gpt-4o"
+    assert value_after["--map-multiplier-no-files"] == "2"
     assert (kwargs["cwd"], kwargs["input"], kwargs["timeout"]) == (tmp_path, "", 600)
     assert kwargs["env"]["OPENAI_API_KEY"] == "dummy"
     # Aider cuts map lines at 100 characters; a narrower console would wrap them into extra lines.

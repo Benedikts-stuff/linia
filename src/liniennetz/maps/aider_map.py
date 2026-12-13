@@ -18,6 +18,11 @@ from liniennetz.graph.model import CodeGraph, node_id
 
 _AIDER_TIMEOUT = 600  # seconds
 _AIDER_FLAGS = (
+    # Pinned, or aider picks the model by the API keys and configuration it finds. The model's
+    # tokenizer counts the budget, and only with a known context window does aider multiply the
+    # budget when no files are in the chat; 2 is aider's default multiplier.
+    "--model", "gpt-4o",
+    "--map-multiplier-no-files", "2",
     "--no-gitignore",  # do not add .aider* to the repo's .gitignore
     "--no-check-update",
     "--no-show-model-warnings",  # no checks and questions about the model and its key
@@ -37,12 +42,14 @@ _BLOCK = re.compile(r"(?:if|elif|else|try|except|finally|with|for|while|match|ca
 def run_aider_map(repo_root: Path, map_tokens: int) -> str:
     """What `aider --show-repo-map --map-tokens <map_tokens>` prints for the git work tree at repo_root.
 
-    repo_root is the top of the work tree, where aider puts its files. Aider stops before any model
-    call, so a placeholder OPENAI_API_KEY is set if there is none. Its ranking iterates over sets of
-    strings, so a fixed PYTHONHASHSEED makes the map nearly repeatable. The work tree stays as it was:
-    the .aider* entries aider creates in repo_root (its tags cache) are removed again, and calls on
-    the same tree take turns. Raises RuntimeError with aider's stderr if aider fails, and also if it
-    runs longer than 600 seconds.
+    repo_root is the top of the work tree, where aider puts its files. The model is pinned to gpt-4o,
+    whose tokenizer counts the budget; with no files in the chat, aider multiplies map_tokens by 2, so
+    the map holds about twice map_tokens tokens. Aider stops before any model call, so a placeholder
+    OPENAI_API_KEY is set if there is none. Its ranking iterates over sets of strings, so a fixed
+    PYTHONHASHSEED makes the map nearly repeatable. The work tree stays as it was: the .aider* entries
+    aider creates in repo_root (its tags cache) are removed again, and calls on the same tree take
+    turns. Raises RuntimeError with aider's stderr if aider fails, and also if it runs longer than 600
+    seconds.
     """
     command = ["aider", "--show-repo-map", "--map-tokens", str(map_tokens), *_AIDER_FLAGS]
     env = {**os.environ, "COLUMNS": _CONSOLE_COLUMNS, "PYTHONHASHSEED": str(SEED)}
