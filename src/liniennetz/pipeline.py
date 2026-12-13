@@ -22,7 +22,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from liniennetz.config import (AIDER_MAP_TOKENS, CI_LEVEL, G0_FULL, G0_HARD, G0_REDUCED, G0_STOP, MIN_SURVIVAL)
+from liniennetz.config import CI_LEVEL, G0_FULL, G0_HARD, G0_REDUCED, G0_STOP, MIN_SURVIVAL
 from liniennetz.data.repos import checkout, commit_time, github_url, show_file
 from liniennetz.data.tasks import Task, load_tasks_jsonl
 from liniennetz.eval.answer import canonical_list
@@ -37,11 +37,11 @@ from liniennetz.harness.position import PositionTracker
 from liniennetz.harness.tools import Toolbox
 from liniennetz.labels.gold import fix_functions, touched_files
 from liniennetz.labels.routes import TaskLabels, label_task
-from liniennetz.maps.aider_map import aider_scores, pagerank_scores, run_aider_map
+from liniennetz.maps.aider_map import pagerank_scores, ranking_scores, run_aider_ranking
 from liniennetz.maps.llm_map import LLMMapStats, llm_scores, summarize_files
-from liniennetz.maps.model import StationMap, build_map, choose_k
+from liniennetz.maps.model import StationMap, build_map
 from liniennetz.maps.oracle import covered_fixes, oracle_scores
-from liniennetz.maps.project import bucket_commits, project_scores, survival
+from liniennetz.maps.project import bucket_commits, survival
 from liniennetz.tokens import TokenCounter
 
 MAP_KINDS = ("K1", "K3", "K4", "K4s")
@@ -51,6 +51,8 @@ _PROBE_REQUEST = "Suche nach dem Text compute_total mit dem Werkzeug suche."
 _PROBE_TOOL = "suche"
 _HTTP_TIMEOUT = 10.0  # seconds for /health and /props
 _ENTRY = re.compile(r"- (\w+): (.*)")
+_AIDER_RANKING = "RepoMap.get_ranked_tags"  # K1 from aider's own ranking (Ruling 23)
+_PAGERANK = "pagerank_scores"  # PageRank on the Straßennetz, for a task without aider's ranking (Ruling 32)
 _CODE_ROOT = Path(__file__).resolve().parent  # inside the liniennetz checkout
 
 
@@ -558,7 +560,8 @@ def label_target(task: Task, pool: list[Task], fixes: dict[str, list[str]], wd: 
 def build_map_file(kind: str, task: Task, wd: Workdir, cache: Path, server: str) -> None:
     """Saves the K1, K4 or K4s map of task with its tokens, and appends its build record to maps/<kind>/build.jsonl.
 
-    The map text is cut to the budget with the server's token counter. A K1 map also names its source and budget.
+    The map text is cut to the budget with the server's token counter. A K1 map also names its source, the aider
+    version and the ranking behind it (Rulings 23 and 32); its build record also the error that left it to PageRank.
     """
     count = llama_token_counter(server)
     iid = task.instance_id
@@ -575,33 +578,28 @@ def build_map_file(kind: str, task: Task, wd: Workdir, cache: Path, server: str)
     tokens = count(m.to_text(graph))
     append_jsonl(wd.build_file(kind), {"step": "map", "instance_id": iid, "seconds": round(seconds, 3),
                                        "stations": len(m.stations), "tokens": tokens, **info})
-    saved = {key: info[key] for key in ("source", "map_tokens") if key in info}
+    saved = {key: info[key] for key in ("source", "aider_version", "ranking") if key in info}
     write_json(wd.map_file(kind, iid), {**m.to_json(), "tokens": tokens, **saved})
 
 
 def k1_scores(root: Path, graph: CodeGraph) -> tuple[dict[str, float], dict[str, Any]]:
-    """Scores of aider's repo map at the smallest budget of AIDER_MAP_TOKENS that names k stations, and its info.
+    """Scores of aider's own repo-map ranking of the work tree at root (Ruling 23), and their info.
 
-    k is choose_k of the graph, and a function counts if it is a non-test node. If aider fails, or names no such
-    function, PageRank stands in. info holds source (aider or pagerank), map_tokens (None for PageRank) and error,
-    aider's last error message or None.
+    The ranking runs once. If it fails, or names no non-test function of graph, PageRank stands in for this task
+    (Ruling 32). info holds source (aider or pagerank), aider_version (None if the ranking failed), ranking (the
+    method behind the scores) and error (why PageRank stands in, else None).
     """
-    k = choose_k(len(graph.non_test_ids()))
-    scores: dict[str, float] = {}
-    used: int | None = None
-    error: str | None = None
-    for map_tokens in AIDER_MAP_TOKENS:
-        try:
-            text = run_aider_map(root, map_tokens)
-        except (RuntimeError, OSError) as failure:  # OSError: aider is not installed
-            error = str(failure)
-            break
-        scores, used = aider_scores(text, graph), map_tokens
-        if len(project_scores(scores, graph)) >= k:
-            break
-    if used is None or not project_scores(scores, graph):
-        return pagerank_scores(graph), {"source": "pagerank", "map_tokens": None, "error": error}
-    return scores, {"source": "aider", "map_tokens": used, "error": error}
+    try:
+        ranking = run_aider_ranking(root)
+    except (RuntimeError, OSError) as failure:  # OSError: aider or its interpreter is missing
+        version, error = None, str(failure)
+    else:
+        if scores := ranking_scores(ranking.tags, graph):
+            return scores, {"source": "aider", "aider_version": ranking.version, "ranking": _AIDER_RANKING,
+                            "error": None}
+        version, error = ranking.version, "Aiders Rangfolge nennt keine Nicht-Test-Funktion des Straßennetzes."
+    return pagerank_scores(graph), {"source": "pagerank", "aider_version": version, "ranking": _PAGERANK,
+                                    "error": error}
 
 
 def build_k3_maps(tasks: list[Task], wd: Workdir, cache: Path, llm: LLMClient, count: TokenCounter,

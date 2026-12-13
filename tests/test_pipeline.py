@@ -52,9 +52,9 @@ def test_cli_help_exits_cleanly():
     assert exc.value.code == 0
 
 # Beyond the plan's tests: the controller rulings for Task 14 (engine marker, round-robin order, /health, freeze
-# hashes and entries, K1 budgets, K3 time buckets, the run guard with frozen settings, report on a work directory),
-# check-edges and Jedi's cache directory (Rulings 25 and 35), and a smoke test of the runbook commands on a mirror of
-# the fixture repo, with a stand-in for the server.
+# hashes and entries, K3 time buckets, the run guard with frozen settings, report on a work directory), K1 from aider's
+# own ranking (Rulings 23 and 32), check-edges and Jedi's cache directory (Rulings 25 and 35), and a smoke test of the
+# runbook commands on a mirror of the fixture repo, with a stand-in for the server.
 
 import hashlib
 import json
@@ -71,7 +71,7 @@ from liniennetz.graph.resolve import EdgeCheck
 from liniennetz.harness import agent
 from liniennetz.harness.agent import RunResult, prompt_hash
 from liniennetz.harness.log import RunLogger
-from liniennetz.maps.aider_map import aider_scores, pagerank_scores
+from liniennetz.maps.aider_map import AiderRanking, RankedTag, pagerank_scores
 from liniennetz.pipeline import (Workdir, build_k3_maps, check_health, evaluate_run, k1_scores, named_sha256,
                                  read_preregistration, round_robin, sha256_file, sha256_path, write_json)
 
@@ -337,26 +337,53 @@ def test_jsonl_appends_survive_a_line_cut_off_by_an_abort(tmp_path):
     pipeline.append_jsonl(path, {"instance_id": "c"})
     assert pipeline.read_jsonl(path) == [{"instance_id": "a"}, {"instance_id": "c"}]
 
-def test_k1_takes_the_smallest_budget_that_names_k_stations(monkeypatch):
+def test_k1_scores_come_from_aiders_own_ranking(monkeypatch):
+    # Ruling 23: one run of aider's ranking per task, in its order over the non-test functions; no budget steps.
     g = build_graph(FIX)
-    sample = (FIXDIR / "aider_sample.txt").read_text()
-    budgets = []
-    monkeypatch.setattr(pipeline, "run_aider_map", lambda root, map_tokens: budgets.append(map_tokens) or sample)
-    assert k1_scores(FIX, g) == (aider_scores(sample, g), {"source": "aider", "map_tokens": 12000, "error": None})
-    assert budgets == [3000, 6000, 12000]  # the sample names 3 functions, k is 30
-    monkeypatch.setattr(pipeline, "choose_k", lambda n: 3)
-    budgets.clear()
-    assert k1_scores(FIX, g)[1]["map_tokens"] == 3000 and budgets == [3000]
+    tags = (RankedTag("tests/test_api.py", 3, "test_create_order"), RankedTag("shop/service.py", 5, "place"),
+            RankedTag("shop/service.py", 4, "OrderService"), RankedTag("shop/pricing.py", 6, "compute_total"))
+    roots = []
+    monkeypatch.setattr(pipeline, "run_aider_ranking", lambda root: roots.append(root) or AiderRanking("0.86.2", tags))
+    assert k1_scores(FIX, g) == (
+        {"shop/service.py::OrderService.place": 1.0, "shop/pricing.py::compute_total": 0.5},
+        {"source": "aider", "aider_version": "0.86.2", "ranking": "RepoMap.get_ranked_tags", "error": None})
+    assert roots == [FIX]
 
 def test_k1_falls_back_to_pagerank_when_aider_fails(monkeypatch):
+    # Ruling 32: PageRank stands in for this task only, and the info says why.
     g = build_graph(FIX)
-    def broken(root, map_tokens):
+    def broken(root):
         raise RuntimeError("aider kaputt")
-    monkeypatch.setattr(pipeline, "run_aider_map", broken)
-    info = {"source": "pagerank", "map_tokens": None, "error": "aider kaputt"}
-    assert k1_scores(FIX, g) == (pagerank_scores(g), info)
-    monkeypatch.setattr(pipeline, "run_aider_map", lambda root, map_tokens: "andere.py:\n│def x():\n")
-    assert k1_scores(FIX, g)[1]["source"] == "pagerank"  # aider ran but named no function of the graph
+    monkeypatch.setattr(pipeline, "run_aider_ranking", broken)
+    assert k1_scores(FIX, g) == (pagerank_scores(g), {"source": "pagerank", "aider_version": None,
+                                                      "ranking": "pagerank_scores", "error": "aider kaputt"})
+    def missing(root):
+        raise FileNotFoundError("aider ist nicht installiert (nicht im PATH).")
+    monkeypatch.setattr(pipeline, "run_aider_ranking", missing)
+    assert k1_scores(FIX, g)[1]["error"] == "aider ist nicht installiert (nicht im PATH)."
+    only_tests = AiderRanking("0.86.2", (RankedTag("tests/test_api.py", 3, "test_create_order"),))
+    monkeypatch.setattr(pipeline, "run_aider_ranking", lambda root: only_tests)  # ran, but named no station
+    assert k1_scores(FIX, g) == (pagerank_scores(g), {
+        "source": "pagerank", "aider_version": "0.86.2", "ranking": "pagerank_scores",
+        "error": "Aiders Rangfolge nennt keine Nicht-Test-Funktion des Straßennetzes."})
+
+def test_a_k1_map_names_its_source_the_aider_version_and_the_ranking(tmp_path, monkeypatch, server):
+    # Rulings 23 and 32: the saved map and its build record name them; map_tokens went with the budget steps.
+    wd, cache = Workdir(tmp_path / "work"), tmp_path / "cache"
+    tree = cache / "trees" / f"o__shop@{'c' * 12}"
+    tree.mkdir(parents=True)
+    (tree / ".liniennetz-ok").touch()  # checkout finds the tree without git
+    write_json(wd.graph_file("t1"), build_graph(FIX).to_json())
+    ranking = AiderRanking("0.86.2", (RankedTag("shop/pricing.py", 6, "compute_total"),
+                                      RankedTag("shop/api.py", 3, "create_order")))
+    monkeypatch.setattr(pipeline, "run_aider_ranking", lambda root: ranking)
+    pipeline.build_map_file("K1", Task("t1", "o/shop", "c" * 40, ISSUE, ""), wd, cache, server().url)
+    named = {"source": "aider", "aider_version": "0.86.2", "ranking": "RepoMap.get_ranked_tags"}
+    saved = pipeline.read_json(wd.map_file("K1", "t1"))
+    assert {key: saved.get(key) for key in named} == named and "map_tokens" not in saved
+    assert [s["node_id"] for s in saved["stations"]] == ["shop/pricing.py::compute_total", "shop/api.py::create_order"]
+    [record] = pipeline.read_jsonl(wd.build_file("K1"))
+    assert {key: record.get(key) for key in named} == named and record["error"] is None and "map_tokens" not in record
 
 class K3Model:
     """LLM for K3: one sentence per file summary; a selection gets all offered ids in their order."""
@@ -427,7 +454,8 @@ def test_maps_summary_counts_the_maps_without_stations(tmp_path, capsys):
     full, empty = build_map("K1", SCORES, g, words, budget=10_000), build_map("K1", {}, g, words)
     for iid, m, tokens in (("dev-1", full, 120), ("test-1", empty, 9), ("reserve_a-1", full, 110)):
         write_json(wd.graph_file(iid), g.to_json())
-        write_json(wd.map_file("K1", iid), {**m.to_json(), "tokens": tokens, "source": "aider", "map_tokens": 3000})
+        named = {"source": "aider", "aider_version": "0.86.2", "ranking": "RepoMap.get_ranked_tags"}
+        write_json(wd.map_file("K1", iid), {**m.to_json(), "tokens": tokens, **named})
     assert main(["--work", str(wd.root), "maps", "--kind", "K1"]) == 0
     out = capsys.readouterr().out.splitlines()
     assert out[0] == "Karten K1: 0 gebaut, 3 schon vorhanden."
@@ -700,8 +728,10 @@ def test_report_on_a_work_dir_with_finished_logs(tmp_path, capsys):
         iid = task.instance_id
         write_json(wd.graph_file(iid), g.to_json())
         write_json(wd.labels_file(iid), label_task(iid, task.repo, ISSUE, FIXES, g).to_json())
-        write_json(wd.map_file("K1", iid), {"kind": "K1", "stations": [], "lines": [], "tokens": 0,
-                                            "source": "pagerank" if iid == "t4" else "aider", "map_tokens": 3000})
+        named = ({"source": "aider", "map_tokens": 3000} if iid == "t1"  # built before Ruling 23
+                 else {"source": "pagerank", "aider_version": None, "ranking": "pagerank_scores"} if iid == "t4"
+                 else {"source": "aider", "aider_version": "0.86.2", "ranking": "RepoMap.get_ranked_tags"})
+        write_json(wd.map_file("K1", iid), {"kind": "K1", "stations": [], "lines": [], "tokens": 0, **named})
         for condition, ids in hits.items():
             split = "reserve_a" if iid == "t5" else "test"
             answer = ("apply_discount",) if iid in ids else ("save_order",)
@@ -736,9 +766,9 @@ def gym_tasks(commit):
 def test_runbook_commands_on_the_fixture_repo(tmp_path, monkeypatch, server, capsys):
     cache, (commit,) = make_mirror(tmp_path)
     monkeypatch.setattr(cli, "load_swe_gym", lambda: gym_tasks(commit))
-    def no_aider(root, map_tokens):
+    def no_aider(root):
         raise RuntimeError("aider fehlt")
-    monkeypatch.setattr(pipeline, "run_aider_map", no_aider)  # in this process: --jobs 1 below
+    monkeypatch.setattr(pipeline, "run_aider_ranking", no_aider)  # in this process: --jobs 1 below
     stub, wd = server(), Workdir(tmp_path / "work")
 
     def run(*args):

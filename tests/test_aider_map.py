@@ -26,14 +26,20 @@ def test_pagerank_covers_non_test_nodes():
 # direction of PageRank, and run_aider_map with a stand-in for aider (flags, environment, errors,
 # work tree, parallel calls), plus once with the real aider if it is installed (controller ruling).
 
+import ast
+import os
 import shutil
 import subprocess
+import sys
 import time
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from liniennetz.graph.model import CodeGraph
-from liniennetz.maps import aider_map
-from liniennetz.maps.aider_map import run_aider_map
+from liniennetz.maps import aider_map, aider_rank
+from liniennetz.maps.aider_map import AiderRanking, RankedTag, ranking_scores, run_aider_map, run_aider_ranking
+from tests.helpers import graph_of
 
 def test_blocks_at_module_level_end_the_class_before_them():
     # Functions in if and try blocks at module level are module functions, as in the Straßennetz.
@@ -285,3 +291,165 @@ def test_real_aider_maps_a_checkout_and_leaves_it_unchanged(tmp_path):
     g = build_graph(tree)
     assert set(aider_scores(text, g)) == set(g.nodes)
     assert git("status", "--porcelain", "--ignored") == ""
+
+# Ruling 23: K1 scores come from aider's own ranking (RepoMap.get_ranked_tags, run by the helper aider_rank.py under
+# aider's interpreter). Its ranked definitions map to the graph node defined at their file and line.
+
+SHAPES = {
+    "geo/shapes.py": (
+        "class Circle:\n"                 # 1
+        "    def area(self):\n"           # 2
+        "        return helper()\n"       # 3
+        "\n"
+        "class Square:\n"                 # 5
+        "    @property\n"                 # 6: Square.area starts at its decorator ...
+        "    def area(self):\n"           # 7
+        "        def side():\n"           # 8: a function inside a function is no node
+        "            return 2\n"
+        "        return side() ** 2\n"
+        "\n"
+        "    @area.setter\n"
+        "    def area(self, value):\n"    # 13: ... and spans its setter
+        "        pass\n"                  # 14
+        "\n"
+        "def helper():\n"                 # 16
+        "    return 1\n"
+        "\n"
+        "area = Circle.area\n"            # 19: inside no function named area
+    ),
+    "tests/test_shapes.py": "def test_area():\n    assert helper() == 1\n",
+}
+
+def test_ranking_scores_follow_aiders_rank_order_over_non_test_functions(tmp_path):
+    ranked = [RankedTag("geo/shapes.py", 19, "area"), RankedTag("geo/shapes.py", 5, "Square"),
+              RankedTag("geo/shapes.py", 2, "area"), RankedTag("tests/test_shapes.py", 1, "test_area"),
+              RankedTag("geo/shapes.py", 8, "side"), RankedTag("geo/shapes.py", 13, "area"),
+              RankedTag("geo/shapes.py", 7, "area"), RankedTag("geo/shapes.py", 16, "helper"),
+              RankedTag("geo/shapes.py", 16, "helper"), RankedTag("geo/gone.py", 1, "helper")]
+    # Kept in rank order: Circle.area, then the method of the same name in Square through its setter, then helper.
+    # Dropped before counting: the alias (no function named area around line 19), the class, the test function,
+    # the nested function, the getter of Square.area and the second helper (repeats), the file outside the graph.
+    assert ranking_scores(ranked, graph_of(tmp_path, SHAPES)) == pytest.approx({
+        "geo/shapes.py::Circle.area": 1.0, "geo/shapes.py::Square.area": 2 / 3, "geo/shapes.py::helper": 1 / 3})
+
+def test_a_definition_names_the_innermost_function_around_its_line(tmp_path):
+    # A name defined twice in a class is one node spanning both definitions, here around the method of B.
+    g = graph_of(tmp_path, {"m.py": ("class A:\n"
+                                     "    def f(self):\n"          # 2
+                                     "        pass\n"
+                                     "    class B:\n"
+                                     "        def f(self):\n"      # 5
+                                     "            pass\n"
+                                     "    def f(self, x):\n"       # 7
+                                     "        pass\n")})
+    assert (g.nodes["m.py::A.f"].start_line, g.nodes["m.py::A.f"].end_line) == (2, 8)
+    assert ranking_scores([RankedTag("m.py", 5, "f"), RankedTag("m.py", 7, "f")], g) == {
+        "m.py::A.B.f": 1.0, "m.py::A.f": 0.5}
+
+def test_a_ranking_without_functions_has_no_scores(tmp_path):
+    g = graph_of(tmp_path, SHAPES)
+    assert ranking_scores([], g) == {}
+    assert ranking_scores([RankedTag("geo/shapes.py", 1, "Circle"),
+                           RankedTag("tests/test_shapes.py", 1, "test_area")], g) == {}
+
+AiderTag = namedtuple("Tag", "rel_fname fname line name kind")  # as aider.repomap defines it; line is 0-based
+
+def test_the_helper_prints_aiders_version_then_one_line_per_ranked_definition(tmp_path, monkeypatch, capsys):
+    def ranked_tags(root):
+        print("Initial repo scan can be slow in larger repos, but only happens once.")  # aider's own output
+        assert root == tmp_path.resolve()
+        # get_ranked_tags also lists files without definitions, as 1-tuples, after the definitions.
+        return "0.86.2", [AiderTag("pkg/a.py", f"{root}/pkg/a.py", 4, "run", "def"), ("README.md",),
+                          AiderTag("pkg/c.py", f"{root}/pkg/c.py", 0, "C", "def")]
+    monkeypatch.setattr(aider_rank, "_ranked_tags", ranked_tags)
+    assert aider_rank.main(["aider_rank.py", str(tmp_path)]) == 0
+    out, err = capsys.readouterr()
+    assert out == ('{"aider_version": "0.86.2"}\n{"path": "pkg/a.py", "line": 5, "name": "run"}\n'
+                   '{"path": "pkg/c.py", "line": 1, "name": "C"}\n')
+    assert "Initial repo scan" in err  # aider's messages stay off the JSON lines
+
+def test_the_helper_imports_only_the_standard_library_and_aider():
+    # It runs under aider's interpreter, which has neither liniennetz nor its dependencies.
+    tree = ast.parse(Path(aider_rank.__file__).read_text(encoding="utf-8"))
+    imports = [node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
+    assert all(isinstance(node, ast.Import) or node.level == 0 for node in imports)
+    modules = {name.split(".")[0] for node in imports
+               for name in ([alias.name for alias in node.names] if isinstance(node, ast.Import) else [node.module])}
+    assert "aider" in modules and modules - {"aider"} <= set(sys.stdlib_module_names)
+
+HELPER_OUTPUT = ('{"aider_version": "0.86.2"}\n{"path": "shop/pricing.py", "line": 6, "name": "compute_total"}\n'
+                 '{"path": "shop/service.py", "line": 4, "name": "OrderService"}\n')
+
+def aider_on_path(tmp_path, monkeypatch, first_line=None):
+    """An aider script on PATH as uv tool installs it; returns the interpreter its first line names."""
+    python = tmp_path / "aider-chat" / "bin" / "python"
+    folder = tmp_path / "bin"
+    folder.mkdir()
+    script = folder / "aider"
+    script.write_text(f"{first_line or f'#!{python}'}\nfrom aider.main import main\n")
+    script.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{folder}{os.pathsep}{os.environ['PATH']}")
+    return python
+
+def stand_in_for_the_helper(monkeypatch, returncode=0, stdout=HELPER_OUTPUT, stderr="", error=None):
+    """Replace the helper's process; each call records the command, its options and whether HOME was empty."""
+    calls = []
+    def run(command, **kwargs):
+        home = Path(kwargs["env"]["HOME"])
+        calls.append((command, kwargs, home.is_dir() and not any(home.iterdir())))
+        if error is not None:
+            raise error
+        return subprocess.CompletedProcess(command, returncode, stdout, stderr)
+    monkeypatch.setattr(aider_map.subprocess, "run", run)
+    return calls
+
+def test_run_aider_ranking_runs_the_helper_under_aiders_interpreter_offline(tmp_path, monkeypatch):
+    tree = tmp_path / "cache" / "trees" / "o__shop@c"
+    tree.mkdir(parents=True)
+    for name in ("AIDER_MODEL", "OPENAI_API_KEY", "PYTHONPATH", "GIT_DIR"):
+        monkeypatch.setenv(name, "aus-der-Umgebung")
+    python = aider_on_path(tmp_path, monkeypatch)
+    calls = stand_in_for_the_helper(monkeypatch)
+    monkeypatch.chdir(tmp_path)
+    ranking = run_aider_ranking(Path("cache/trees/o__shop@c"))  # checkout's path under a relative --cache
+    assert ranking == AiderRanking("0.86.2", (RankedTag("shop/pricing.py", 6, "compute_total"),
+                                              RankedTag("shop/service.py", 4, "OrderService")))
+    [(command, kwargs, home_was_empty)] = calls
+    # -P: the helper's folder, with modules such as model.py, must not shadow modules that aider imports.
+    assert command == [str(python), "-P", aider_rank.__file__, str(tree.resolve())]
+    # Only what the helper needs: no aider configuration, no keys, no Python or git settings of the caller. PATH
+    # finds git; HOME is an empty folder without ~/.aider.conf.yml or .env; the hash seed fixes aider's set order.
+    env = kwargs["env"]
+    assert env == {"PATH": os.environ["PATH"], "HOME": env["HOME"], "PYTHONHASHSEED": "0",
+                   "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
+    assert home_was_empty and str(kwargs["cwd"]) == env["HOME"] and not Path(env["HOME"]).exists()
+    assert (kwargs["timeout"], kwargs["capture_output"], kwargs["text"]) == (600, True, True)
+    assert list(tree.iterdir()) == []
+
+@pytest.mark.parametrize("outcome, message", [
+    ({"returncode": 1, "stderr": "AttributeError: 'RepoMap' object has no attribute 'get_ranked_tags'"},
+     "Exit-Code 1.*get_ranked_tags"),
+    ({"error": subprocess.TimeoutExpired("python", 600)}, "600 s"),
+    ({"stdout": "Initial repo scan\n"}, "nicht lesbar"),
+    ({"stdout": ""}, "nicht lesbar"),
+    ({"stdout": '{"aider_version": "0.86.2"}\n{"path": "shop/api.py"}\n'}, "nicht lesbar"),
+])
+def test_run_aider_ranking_raises_runtime_error_when_the_helper_fails(tmp_path, monkeypatch, outcome, message):
+    aider_on_path(tmp_path, monkeypatch)
+    calls = stand_in_for_the_helper(monkeypatch, **outcome)
+    with pytest.raises(RuntimeError, match=message):
+        run_aider_ranking(tmp_path)
+    assert not Path(calls[0][1]["env"]["HOME"]).exists()
+
+def test_run_aider_ranking_raises_os_error_without_aider_or_its_interpreter(tmp_path, monkeypatch):
+    monkeypatch.setenv("PATH", str(tmp_path / "leer"))
+    with pytest.raises(OSError, match="aider"):
+        run_aider_ranking(tmp_path)
+    aider_on_path(tmp_path, monkeypatch, first_line="#!/usr/bin/env python3")  # names no interpreter of its own
+    with pytest.raises(OSError, match="Interpreter"):
+        run_aider_ranking(tmp_path)
+
+def test_run_aider_ranking_raises_os_error_if_aiders_interpreter_is_gone(tmp_path, monkeypatch):
+    aider_on_path(tmp_path, monkeypatch)  # its interpreter does not exist; the real subprocess.run starts nothing
+    with pytest.raises(OSError):
+        run_aider_ranking(tmp_path)
