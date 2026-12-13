@@ -24,8 +24,8 @@ def fix_functions(patch: str, sources: dict[str, str]) -> set[str]:
 
     Only *.py files that exist at the base commit, have an entry in sources and parse count, as in
     the Straßennetz. A removed line counts for the innermost function containing it. An added line
-    counts for the function F of the preceding source line in the hunk if it is not blank, is
-    indented deeper than F's def line, and no non-blank added line since that source line was
+    counts for the function F of the preceding non-blank source line in the hunk if it is not blank,
+    is indented deeper than F's def line, and no non-blank added line since that source line was
     indented at most as deep: a new def, class, decorator or statement at F's level closes F.
     """
     fixes: set[str] = set()
@@ -54,9 +54,13 @@ def _hunk_fixes(hunk: Hunk, path: str, graph: CodeGraph, lines: list[str]) -> se
     owner: FunctionNode | None = None  # F; None outside functions and once F is closed
     for line in hunk:
         if line.is_removed or line.is_context:
-            owner = graph.node_at(path, line.source_line_no)
-            if line.is_removed and owner is not None:
-                fixes.add(owner.id)
+            node = graph.node_at(path, line.source_line_no)
+            if line.is_removed and node is not None:
+                fixes.add(node.id)
+            # Blank lines neither open nor close a block, as in Python. The blank line after F's
+            # last statement lies in no function; lines appended after it still belong to F.
+            if line.value.strip():
+                owner = node
         elif line.is_added and owner is not None and line.value.strip():
             # start_line is the def line or its first decorator, indented alike.
             if _indent(line.value) > _indent(lines[owner.start_line - 1]):

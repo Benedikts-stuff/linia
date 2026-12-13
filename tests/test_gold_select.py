@@ -68,8 +68,8 @@ def test_new_function_is_not_a_fix_function():
 
 # Beyond the plan's tests: removed lines, methods and class attributes (Review Focus 1), the
 # base-commit path of a renamed file, files that are new, not *.py, missing from sources or
-# unparsable, the bounds of eligible, allocate's rest and deficit rules, seed versus task order,
-# all files of write_selection.
+# unparsable, blank lines after a function, the bounds of eligible, allocate's rest and deficit
+# rules, seed versus task order, all files of write_selection.
 
 METHOD_BODY = """\
 diff --git a/shop/service.py b/shop/service.py
@@ -179,6 +179,102 @@ def test_only_existing_parsable_py_files_in_sources_count():
             "shop/pricing.pyi": "def apply_discount(total, code): ...\n"}  # stubs are not in the graph
     assert touched_files(diff) == {"shop/pricing.pyi", "shop/broken.py", "shop/pricing.py", "shop/repo.py"}
     assert fix_functions(diff, srcs) == {"shop/repo.py::save_order"}
+
+# A function's lines end with its last statement, so the blank line after it lies in no function.
+# Git's default diff writes that blank line as context before lines appended to the function. Like
+# Python's tokenizer, the rules skip blank lines: they neither open nor close a block. The patches
+# are git 2.53's output without index lines; \x20 is the single space git writes on a blank line.
+
+CHECKS = """\
+def validate(x):
+    if x < 0:
+        raise ValueError("negative")
+
+
+def other():
+    pass
+"""
+
+CONFIG = """\
+class Config:
+    def __init__(self, path):
+        self.path = path
+        self.values = {}
+
+    def get(self, key):
+        return self.values[key]
+"""
+
+APPENDED = """\
+diff --git a/checks.py b/checks.py
+--- a/checks.py
++++ b/checks.py
+@@ -2,6 +2,9 @@ def validate(x):
+     if x < 0:
+         raise ValueError("negative")
+\x20
++    if x > 100:
++        raise ValueError("too large")
++
+\x20
+ def other():
+     pass
+diff --git a/conf.py b/conf.py
+--- a/conf.py
++++ b/conf.py
+@@ -3,5 +3,8 @@ class Config:
+         self.path = path
+         self.values = {}
+\x20
++        if path.endswith(".toml"):
++            self.load_toml()
++
+     def get(self, key):
+         return self.values[key]
+"""
+
+NEW_FUNCTION = """\
+diff --git a/checks.py b/checks.py
+--- a/checks.py
++++ b/checks.py
+@@ -3,5 +3,9 @@ def validate(x):
+         raise ValueError("negative")
+\x20
+\x20
++def normalize(code):
++    return code.upper()
++
++
+ def other():
+     pass
+"""
+
+# Without a blank line before the new def, git puts the old blank line into the new function.
+NEW_FUNCTION_AROUND_A_BLANK_LINE = """\
+diff --git a/checks.py b/checks.py
+--- a/checks.py
++++ b/checks.py
+@@ -1,7 +1,9 @@
+ def validate(x):
+     if x < 0:
+         raise ValueError("negative")
++def normalize(code):
+\x20
++    return code.upper()
+\x20
+ def other():
+     pass
+"""
+
+def test_lines_appended_after_a_blank_line_count_for_the_function():
+    assert fix_functions(APPENDED, {"checks.py": CHECKS, "conf.py": CONFIG}) == {
+        "checks.py::validate", "conf.py::Config.__init__"}
+
+def test_a_new_function_after_a_blank_line_is_not_a_fix_function():
+    # validate stays F across the blank lines until the new def closes it ...
+    assert fix_functions(NEW_FUNCTION, {"checks.py": CHECKS}) == set()
+    # ... and a blank line after the new def does not reopen it.
+    assert fix_functions(NEW_FUNCTION_AROUND_A_BLANK_LINE, {"checks.py": CHECKS}) == set()
 
 def test_eligible_means_one_to_five_fix_functions():
     assert [eligible({f"f{j}" for j in range(k)}) for k in (0, 1, 5, 6)] == [False, True, True, False]
