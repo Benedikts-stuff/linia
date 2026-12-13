@@ -364,6 +364,11 @@ Erwartet nach jedem `maps` (Ruling 28):
 
 K3 fasst jede Datei einmal pro Repo zusammen und braucht die meiste GPU-Zeit dieses Abschnitts.
 
+Endet `maps` mit einem Serverausfall (Exit-Code 2, Zeile `Serverausfall: …`), nach dem Neuladen (Abschnitt 2)
+derselbe Befehl ohne `--force`: Er baut die fehlenden Karten. `maps … --force` löscht zuerst alle Karten der Art, bei
+K3 samt Zusammenfassungen und Auswahlen (`--force: … gelöscht, sie werden neu gebaut; …`); nach einem Abbruch also ohne
+`--force` fortsetzen, mit `--force` beginnt der Bau von vorn.
+
 ## 6. Dev-Pilot und Kanarienvogel (Plan Step 8)
 
 1. **Kanarienvogel-Referenz anlegen.** Eine feste Anfrage mit 256 Tokens Prosa, gesendet mit dem Client der Läufe

@@ -989,6 +989,57 @@ def test_runbook_commands_on_the_fixture_repo(tmp_path, monkeypatch, server, cap
     code, out = run("check-determinism", "--n", "2")
     assert code == 0 and "Übereinstimmung von K0 auf 2 Dev-Aufgaben: 1.00" in out
 
+def fixture_run(tmp_path, monkeypatch, stub, capsys):
+    """run(*args): exit code, stdout and stderr of the CLI with stub as the server, on a mirror of the fixture repo
+    after select (2 dev and 2 test tasks), graphs and labels; K1 from PageRank, as aider is left out."""
+    cache, (commit,) = make_mirror(tmp_path)
+    monkeypatch.setattr(cli, "load_swe_gym", lambda: gym_tasks(commit))
+    def no_aider(root):
+        raise RuntimeError("aider fehlt")
+    monkeypatch.setattr(pipeline, "run_aider_ranking", no_aider)
+    monkeypatch.setattr(cli, "aider_version", lambda: "0.86.2")
+
+    def run(*args):
+        code = main(["--work", str(tmp_path / "work"), "--cache", str(cache), "--server", stub.url, "--jobs", "1",
+                     *args])
+        out, err = capsys.readouterr()
+        return code, out, err
+
+    for step in (("select", "--repos", "o/shop", "--sizes", "dev=2,test=2,reserve_a=0,reserve_b=0"), ("graphs",),
+                 ("labels",)):
+        assert run(*step)[0] == 0
+    return run
+
+@pytest.mark.parametrize("kind, deleted", [
+    ("K1", "4 Karten K1 gelöscht"),
+    ("K3", "4 Karten K3 samt Zusammenfassungen und Auswahlen gelöscht"),
+    ("K4", "4 Karten K4 gelöscht"),
+])
+def test_maps_force_stopped_by_an_outage_goes_on_without_force(tmp_path, monkeypatch, server, capsys, kind, deleted):
+    # Rauchtest: an outage stopped `maps --force` with "ein neuer Start setzt fort", but the new start without --force
+    # found the old maps and kept them all. --force deletes them first now, as run --force does with its logs.
+    stub = server()
+    run = fixture_run(tmp_path, monkeypatch, stub, capsys)
+    assert run("maps", "--kind", "K4")[0] == 0 and run("maps", "--kind", kind)[0] == 0
+    serve = stub._post
+    stub._post = lambda path, body: (503, {"error": "Loading model"})  # the server is down
+    code, announced, err = run("maps", "--kind", kind, "--force")
+    assert code == 2 and err.startswith(cli.SERVER_DOWN)
+    stub._post, chats = serve, stub.chats
+    code, out, _ = run("maps", "--kind", kind)
+    assert code == 0 and out.startswith(f"Karten {kind}: 4 gebaut, 0 schon vorhanden.")
+    assert announced.startswith(f"--force: {deleted}")
+    assert (stub.chats > chats) == (kind == "K3")  # K3 sums up and picks anew, not from the old answers
+
+def test_maps_k1_force_deletes_no_map_before_the_aider_check(tmp_path, monkeypatch, server, capsys):
+    # Ruling 43: a refused K1 build leaves the maps there are.
+    run = fixture_run(tmp_path, monkeypatch, server(), capsys)
+    assert run("maps", "--kind", "K1")[0] == 0
+    monkeypatch.setattr(cli, "aider_version", lambda: "0.85.1")
+    code, out, err = run("maps", "--kind", "K1", "--force")
+    assert code == 1 and out == "" and "aider 0.85.1 statt 0.86.2" in err
+    assert len(list((tmp_path / "work" / "maps" / "K1").glob("*.json"))) == 4
+
 def test_coverage_gives_the_share_of_tasks_and_of_fix_functions(tmp_path, server, capsys):
     # Ruling 34: the share of tasks whose fix functions are all covered stays first; the share of fix functions follows.
     cache, (commit,) = make_mirror(tmp_path)

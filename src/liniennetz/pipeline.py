@@ -618,22 +618,21 @@ def k1_scores(root: Path, graph: CodeGraph) -> tuple[dict[str, float], dict[str,
                                     "error": error}
 
 
-def build_k3_maps(tasks: list[Task], wd: Workdir, cache: Path, llm: LLMClient, count: TokenCounter,
-                  force: bool = False) -> int:
-    """Saves the K3 maps of tasks that have none (all with force), repo by repo; returns how many it built.
+def build_k3_maps(tasks: list[Task], wd: Workdir, cache: Path, llm: LLMClient, count: TokenCounter) -> int:
+    """Saves the K3 maps of tasks that have none, repo by repo; returns how many it built.
 
     Per repo the model sums up the files once, at the middle commit of the base commits of the repo's tasks, and
     picks stations once per time bucket of these commits (bucket_commits), at the bucket's reference commit. A task
     gets the stations of its bucket, projected onto its graph; if less than MIN_SURVIVAL of them survive (none of an
     empty pick, Ruling 28), the model picks anew for this task from the same summaries. Summaries and picks are saved,
-    so a new start reuses them.
+    so a new start reuses them; to build anew, delete them with the maps (maps --force does).
     """
     built = 0
     for repo in sorted({task.repo for task in tasks}):
         repo_tasks = sorted((task for task in tasks if task.repo == repo), key=lambda task: task.instance_id)
-        todo = [task for task in repo_tasks if force or not wd.map_file("K3", task.instance_id).exists()]
+        todo = [task for task in repo_tasks if not wd.map_file("K3", task.instance_id).exists()]
         if todo:
-            builder = _K3Repo(repo, repo_tasks, wd, cache, llm, count, force)
+            builder = _K3Repo(repo, repo_tasks, wd, cache, llm, count)
             for task in todo:
                 builder.build(task)
             built += len(todo)
@@ -643,9 +642,9 @@ def build_k3_maps(tasks: list[Task], wd: Workdir, cache: Path, llm: LLMClient, c
 class _K3Repo:
     """K3 maps of the tasks of one repo; see build_k3_maps."""
 
-    def __init__(self, repo: str, tasks: list[Task], wd: Workdir, cache: Path, llm: LLMClient, count: TokenCounter,
-                 force: bool) -> None:
-        self._repo, self._wd, self._cache, self._llm, self._count, self._force = repo, wd, cache, llm, count, force
+    def __init__(self, repo: str, tasks: list[Task], wd: Workdir, cache: Path, llm: LLMClient,
+                 count: TokenCounter) -> None:
+        self._repo, self._wd, self._cache, self._llm, self._count = repo, wd, cache, llm, count
         self._url = github_url(repo)
         self._task_at = {task.base_commit: task for task in tasks}  # one task per commit, for that commit's graph
         times = {commit: commit_time(self._url, commit, cache) for commit in sorted(self._task_at)}
@@ -674,7 +673,7 @@ class _K3Repo:
     def _summary(self) -> dict[str, str]:
         if self._summaries is None:
             path = self._wd.summaries_file(self._repo)
-            saved = read_json(path) if path.exists() and not self._force else None
+            saved = read_json(path) if path.exists() else None
             if saved is not None and saved["commit"] == self._middle:
                 self._summaries = saved["summaries"]
             else:
@@ -690,7 +689,7 @@ class _K3Repo:
     def _pick(self, reference: str) -> dict[str, float]:
         if reference not in self._picks:
             path = self._wd.selection_file(self._repo, reference)
-            if path.exists() and not self._force:
+            if path.exists():
                 self._picks[reference] = read_json(path)["scores"]
             else:
                 root, graph = self._tree(reference)

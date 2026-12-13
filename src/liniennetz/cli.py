@@ -177,20 +177,25 @@ def cmd_labels(args: argparse.Namespace) -> int:
 def cmd_maps(args: argparse.Namespace) -> int:
     """Maps of one kind for dev, test and reserve A; then station counts and tokens of all kinds.
 
-    K1 first checks, once, that the aider on PATH is AIDER_VERSION (Ruling 43).
+    K1 first checks, once, that the aider on PATH is AIDER_VERSION (Ruling 43). With --force the maps of the kind are
+    deleted before the build (_drop_maps), so a forced build that stops, e.g. on an outage, goes on with a new start
+    without --force.
     """
     wd = Workdir(args.work)
     tasks = _split_tasks(wd, _MAPPED_SPLITS)
     _require(wd.graph_file, tasks, "Straßennetze", "liniennetz graphs")
     if args.kind in ("K4", "K4s"):
         _require(wd.labels_file, tasks, "Labels", "liniennetz labels")
+    todo = [task for task in tasks if args.force or not wd.map_file(args.kind, task.instance_id).exists()]
+    if args.kind == "K1" and todo:
+        _require_aider()
+    if args.force:
+        _drop_maps(wd, args.kind, tasks)
     if args.kind == "K3":
         llm = make_client(args.server, _protocol(args), _effort(_effort_name(args)))
-        built = build_k3_maps(tasks, wd, args.cache, llm, llama_token_counter(args.server), args.force)
+        built = build_k3_maps(tasks, wd, args.cache, llm, llama_token_counter(args.server))
     else:
-        todo = [task for task in tasks if args.force or not wd.map_file(args.kind, task.instance_id).exists()]
-        if args.kind == "K1" and todo:
-            _require_aider()
+        if args.kind == "K1":
             _fetch_commits(todo, args.cache)
         jobs = [(args.kind, task, wd, args.cache, args.server) for task in todo]
         _each(build_map_file, jobs, args.jobs, f"maps {args.kind}", args.cache)
@@ -847,6 +852,21 @@ def _print_map_summary(wd: Workdir, tasks: list[Task]) -> None:
     print(_table(["Karte", "Karten", "ohne Stationen", "Stationen (min)", "Stationen (Mittel)", "Tokens (max)"], rows))
     if sources:
         print("K1-Quelle: " + ", ".join(f"{source} {n}" for source, n in sorted(sources.items())))
+
+
+def _drop_maps(wd: Workdir, kind: str, tasks: list[Task]) -> None:
+    """maps --force: deletes the saved maps of kind of tasks, for K3 also the summaries and selections they come from.
+
+    Overwritten one by one instead, the maps that a forced build had not reached when it stopped would be kept by a
+    new start without --force, and K3 would build the others again from the old summaries and selections.
+    """
+    maps = [path for task in tasks if (path := wd.map_file(kind, task.instance_id)).exists()]
+    sources = [] if kind != "K3" else [*{wd.summaries_file(task.repo) for task in tasks},
+                                       *{wd.selection_file(task.repo, task.base_commit) for task in tasks}]
+    for path in [*maps, *sources]:
+        path.unlink(missing_ok=True)
+    what = f"{len(maps)} Karten {kind}" + (" samt Zusammenfassungen und Auswahlen" if sources else "")
+    print(f"--force: {what} gelöscht, sie werden neu gebaut; nach einem Abbruch ohne --force fortsetzen.", flush=True)
 
 
 def _edge_verdict(check: EdgeCheck) -> tuple[bool, str]:
