@@ -46,6 +46,7 @@ def test_server_down_is_raised_not_counted(tmp_path):
 
 import hashlib
 import json
+import re
 from dataclasses import replace
 from pathlib import Path
 from liniennetz.config import LLM_ERROR_LIMIT, MAX_ANSWER_FUNCTIONS, MAX_STEPS
@@ -210,6 +211,30 @@ def test_template_parts_are_trimmed_joined_and_keep_their_braces(tmp_path, monke
     assert system_prompt("K1", "S1 f {x}") == ('Rufe so auf: {"tool": "antworte"}\n\n'
                                                'Karte:\nS1 f {x}\nZum Beispiel {"id": "S1"}.')
     assert prompt_hash() == hashlib.sha256(template.read_bytes()).hexdigest()
+
+# Hand edits of the shipped template (dev pilot) that would drop the map from K1 to K4s or leak it into K0.
+LINE_ERROR, PLACEHOLDER_ERROR = "Die Zeile ---KARTE---", "Der Platzhalter {karte}"
+
+@pytest.mark.parametrize("edit, error", [
+    pytest.param(lambda t: t.replace("---KARTE---", "--- KARTE ---"), LINE_ERROR, id="separator-spaced"),
+    pytest.param(lambda t: t.replace("---KARTE---\n", "---KARTE--- \n"), LINE_ERROR, id="separator-trailing-space"),
+    pytest.param(lambda t: t.replace("---KARTE---\n", "---KARTE---\n---KARTE---\n"), LINE_ERROR, id="separator-twice"),
+    pytest.param(lambda t: t.replace("{karte}", "{Karte}"), PLACEHOLDER_ERROR, id="placeholder-misspelled"),
+    pytest.param(lambda t: t.replace("{karte}", "{karte}\n{karte}"), PLACEHOLDER_ERROR, id="placeholder-twice"),
+    pytest.param(lambda t: "{karte}\n" + t, PLACEHOLDER_ERROR, id="placeholder-in-general-part"),
+])
+@pytest.mark.parametrize("condition, map_text", [("K0", None), ("K4", "KARTE-XYZ")])
+def test_a_broken_template_raises_before_the_run_starts(tmp_path, monkeypatch, edit, error, condition, map_text):
+    shipped = (Path(agent.__file__).parent / "prompts" / "system.md").read_text(encoding="utf-8")
+    broken, log = tmp_path / "system.md", tmp_path / "r.jsonl"
+    broken.write_text(edit(shipped), encoding="utf-8")
+    monkeypatch.setattr(agent, "_PROMPT_FILE", broken)
+    with pytest.raises(ValueError, match=re.escape(error)):
+        system_prompt(condition, map_text)
+    with pytest.raises(ValueError, match=re.escape(error)):
+        run_task(TASK, make_box(map_text is not None), map_text, FakeLLM([]), RunLogger(log), RunConfig(condition),
+                 words)
+    assert not log.exists()
 
 def test_shipped_prompt_names_format_limits_and_the_map_steps():
     general, with_map = system_prompt("K0", None), system_prompt("K4", "KARTE-XYZ")

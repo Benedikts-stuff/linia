@@ -63,15 +63,36 @@ class RunResult:
 def system_prompt(condition: str, map_text: str | None) -> str:
     """The template's general part; with map_text, a blank line and its map part with map_text for {karte}.
 
-    K0 is the only condition without a map, so a map_text that does not fit the condition raises ValueError.
+    K0 is the only condition without a map, so a map_text that does not fit the condition raises ValueError, and
+    so does a broken template (see _template_parts), whatever the condition.
     """
     if (map_text is None) != (condition == _MAPLESS_CONDITION):
         raise ValueError(f"Bedingung {condition} passt nicht zum Kartentext: nur {_MAPLESS_CONDITION} "
                          f"läuft ohne Karte, jede andere Bedingung mit.")
-    general, _, map_part = _PROMPT_FILE.read_text(encoding="utf-8").partition(_MAP_SEPARATOR)
+    general, map_part = _template_parts()
     if map_text is None:
         return general.strip()
     return f"{general.strip()}\n\n{map_part.strip().replace(_MAP_PLACEHOLDER, map_text)}"
+
+
+def _template_parts() -> tuple[str, str]:
+    """General part and map part of the template file.
+
+    The file is edited by hand in the dev pilot, and the edits are not tested before the freeze. A separator line
+    or {karte} lost in an edit would silently give every map condition a prompt without its map, or K0 the map
+    part. So the separator line must occur exactly once and on a line of its own, and {karte} exactly once, below
+    it; otherwise ValueError, also for K0.
+    """
+    text = _PROMPT_FILE.read_text(encoding="utf-8")
+    general, separator, map_part = text.partition(_MAP_SEPARATOR)
+    line = _MAP_SEPARATOR.strip()
+    if not separator or text.count(line) != 1:
+        raise ValueError(f"Prompt-Vorlage {_PROMPT_FILE}: Die Zeile {line} muss genau einmal vorkommen, als eigene "
+                         f"Zeile ohne Leerzeichen.")
+    if map_part.count(_MAP_PLACEHOLDER) != 1 or _MAP_PLACEHOLDER in general:
+        raise ValueError(f"Prompt-Vorlage {_PROMPT_FILE}: Der Platzhalter {_MAP_PLACEHOLDER} muss genau einmal "
+                         f"vorkommen, im Kartenteil nach der Zeile {line}.")
+    return general, map_part
 
 
 def prompt_hash() -> str:
