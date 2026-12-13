@@ -1,0 +1,516 @@
+import pytest
+from liniennetz.cli import main
+from liniennetz.data.tasks import Task
+from liniennetz.graph.build import build_graph
+from liniennetz.harness.llm import FakeLLM, LLMReply, ServerDown
+from liniennetz.labels.routes import label_task
+from liniennetz.maps.model import build_map
+from liniennetz.pipeline import TaskContext, agreement, preregistration_text, probe_tools, run_condition
+from tests.helpers import FIX, FIXDIR, SCORES, reply_tool, words
+
+ISSUE = (FIXDIR / "issues" / "discount.md").read_text()
+FIXES = {"shop/pricing.py::apply_discount"}
+
+def context():
+    g = build_graph(FIX)
+    labels = label_task("t1", "o/shop", ISSUE, FIXES, g)
+    return {"t1": TaskContext(root=FIX, graph=g, labels=labels,
+                              maps={"K4": build_map("K4", SCORES, g, words, budget=10_000)})}
+
+def test_run_condition_evaluates_and_resumes(tmp_path):
+    task = Task("t1", "o/shop", "c", ISSUE, "")
+    llm = FakeLLM([reply_tool("antworte", {"funktionen": ["apply_discount"], "begruendung": ["x"]})])
+    recs = run_condition("K4", [task], context(), llm, tmp_path, words)
+    assert (recs[0]["acc5"], recs[0]["status"], recs[0]["condition"]) == (True, "ok", "K4")
+    assert recs[0]["answer"] == ["shop/pricing.py::apply_discount"]
+    assert (tmp_path / "K4" / "t1.jsonl").exists()
+    assert run_condition("K4", [task], context(), FakeLLM([]), tmp_path, words) == recs
+
+def test_run_condition_aborts_on_server_down(tmp_path):
+    task = Task("t1", "o/shop", "c", ISSUE, "")
+    with pytest.raises(ServerDown):
+        run_condition("K4", [task], context(), FakeLLM([ServerDown("weg")]), tmp_path, words)
+    assert not (tmp_path / "K4" / "t1.jsonl").exists()
+
+def test_probe_tools_counts_valid_calls():
+    llm = FakeLLM([reply_tool("suche", {"text": "compute_total"}), LLMReply("kein Werkzeug", (), 1, 1)])
+    assert probe_tools(llm, n=2) == (1, 2)
+
+def test_agreement_compares_hits_and_top5():
+    a = [{"instance_id": "1", "acc5": True, "answer": ["x"]}, {"instance_id": "2", "acc5": False, "answer": ["y"]}]
+    b = [{"instance_id": "1", "acc5": True, "answer": ["x"]}, {"instance_id": "2", "acc5": True, "answer": ["z"]}]
+    assert agreement(a, b) == 0.5
+
+def test_preregistration_lists_keys_sorted_and_names_the_rule():
+    text = preregistration_text({"test_sha256": "a" * 64, "git_commit": "abc", "prompt_sha256": "b" * 64})
+    assert text.index("git_commit") < text.index("prompt_sha256") < text.index("test_sha256")
+    assert "G0" in text and "7.5" in text
+
+def test_cli_help_exits_cleanly():
+    with pytest.raises(SystemExit) as exc:
+        main(["--help"])
+    assert exc.value.code == 0
+
+# Beyond the plan's tests: the controller rulings for Task 14 (engine marker, round-robin order, /health, freeze
+# hashes and entries, K1 budgets, K3 time buckets, the run guard with frozen settings, report on a work directory)
+# and a smoke test of the runbook commands on a mirror of the fixture repo, with a stand-in for the server.
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import threading
+from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from liniennetz import cli, pipeline
+from liniennetz.data.tasks import save_tasks_jsonl
+from liniennetz.harness.agent import RunResult, prompt_hash
+from liniennetz.harness.log import RunLogger
+from liniennetz.maps.aider_map import aider_scores, pagerank_scores
+from liniennetz.pipeline import (Workdir, build_k3_maps, check_health, evaluate_run, k1_scores, named_sha256,
+                                 read_preregistration, round_robin, sha256_file, sha256_path, write_json)
+
+PATCH = {name: (FIXDIR / "patches" / f"{name}.diff").read_text()
+         for name in ("discount", "inside_body", "module_only", "new_function")}
+
+def git(repo, *args, env=None):
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True,
+                            env={**os.environ, **(env or {})})
+    return result.stdout.strip()
+
+def commit_all(repo, message, day=1):
+    date = {"GIT_AUTHOR_DATE": f"2020-01-{day:02d}T00:00:00", "GIT_COMMITTER_DATE": f"2020-01-{day:02d}T00:00:00"}
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", message,
+        "--allow-empty", env=date)
+    return git(repo, "rev-parse", "HEAD")
+
+def make_mirror(tmp_path, *changes):
+    """Cache with a bare mirror of o/shop: the minirepo, then one commit per dict {path: text or None to delete}.
+
+    Returns the cache and the commits, oldest first, a day apart.
+    """
+    src = tmp_path / "src"
+    shutil.copytree(FIX, src, ignore=shutil.ignore_patterns("__pycache__"))
+    git(src, "init", "-q")
+    commits = []
+    for day, change in enumerate([{}, *changes], start=1):
+        for path, text in change.items():
+            (src / path).unlink() if text is None else (src / path).write_text(text)
+        commits.append(commit_all(src, f"v{day}", day))
+    cache = tmp_path / "cache"
+    subprocess.run(["git", "clone", "-q", "--bare", str(src), str(cache / "mirrors" / "o__shop.git")],
+                   capture_output=True, check=True)
+    return cache, commits
+
+def completion(name, arguments=None, content=None):
+    calls = [] if name is None else [{"id": "call_1", "type": "function",
+                                      "function": {"name": name, "arguments": json.dumps(arguments)}}]
+    message = {"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})}
+    return {"id": "c1", "object": "chat.completion", "created": 0, "model": "qwen4",
+            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
+            "usage": {"prompt_tokens": 50, "completion_tokens": 7, "total_tokens": 57}}
+
+def offered_ids(prompt):
+    """Function ids listed in a K3 selection prompt, in their order."""
+    return [line.strip() for line in prompt.splitlines() if line.startswith("  ") and "::" in line]
+
+class Server:
+    """Stand-in for llama-server on a free port of 127.0.0.1.
+
+    GET /health answers health and GET /props props; POST /tokenize counts one token per word. A chat request with
+    only the tool suche gets a call of suche, one with other tools a call of antworte with answer; without tools a K3
+    selection prompt gets the offered ids as JSON list, any other prompt one sentence. Other paths answer 404.
+    """
+
+    def __init__(self, health=(200, {"status": "ok"}), answer=("apply_discount",)):
+        self.health, self.answer, self.chats = health, list(answer), 0
+        self.props = {"build_info": "b5000-abc123", "model_path": "/m/qwen4.gguf"}
+        stub = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                stub._send(self, *{"/health": stub.health, "/props": (200, stub.props)}.get(self.path, (404, {})))
+
+            def do_POST(self):
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"null")
+                stub._send(self, *stub._post(self.path, body))
+
+            def log_message(self, *args):
+                pass
+
+        self._http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self._http.server_address[1]}"
+        threading.Thread(target=self._http.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
+
+    def _post(self, path, body):
+        if path == "/tokenize":
+            return 200, {"tokens": body["content"].split()}
+        if path != "/v1/chat/completions":
+            return 404, {}
+        self.chats += 1
+        tools = [tool["function"]["name"] for tool in body.get("tools", [])]
+        prompt = body["messages"][-1]["content"]
+        if tools == ["suche"]:
+            return 200, completion("suche", {"text": "compute_total"})
+        if tools:
+            return 200, completion("antworte", {"funktionen": self.answer, "begruendung": ["weil"] * len(self.answer)})
+        if "JSON-Liste" in prompt:
+            return 200, completion(None, content=json.dumps(offered_ids(prompt)))
+        return 200, completion(None, content="Eine Datei des Shops.")
+
+    @staticmethod
+    def _send(handler, status, value):
+        data = json.dumps(value).encode()
+        handler.send_response(status)
+        handler.send_header("Content-Type", "application/json")
+        handler.send_header("Content-Length", str(len(data)))
+        handler.end_headers()
+        handler.wfile.write(data)
+
+    def close(self):
+        self._http.shutdown()
+        self._http.server_close()
+
+@pytest.fixture
+def server():
+    servers = []
+    def start(**kwargs):
+        servers.append(Server(**kwargs))
+        return servers[-1]
+    yield start
+    for stub in servers:
+        stub.close()
+
+def closed_port_url():
+    import socket
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return f"http://127.0.0.1:{s.getsockname()[1]}"
+
+# --- pipeline ---
+
+@pytest.mark.parametrize("markers, restarted", [(["a:1", "a:2"], True), (["a:1", "a:1"], False),
+                                                ([None, "a:2"], False)])
+def test_engine_restart_during_a_task_counts_as_server_down(tmp_path, markers, restarted):
+    task = Task("t1", "o/shop", "c", ISSUE, "")
+    values = iter(markers)
+    llm = FakeLLM([reply_tool("antworte", {"funktionen": ["apply_discount"]})])
+    log = tmp_path / "K4" / "t1.jsonl"
+    if restarted:
+        with pytest.raises(ServerDown, match="Engine während der Aufgabe neu gestartet"):
+            run_condition("K4", [task], context(), llm, tmp_path, words, marker=lambda: next(values))
+        assert not log.exists()
+    else:
+        recs = run_condition("K4", [task], context(), llm, tmp_path, words, marker=lambda: next(values))
+        assert recs[0]["status"] == "ok" and RunLogger.finished(log)
+
+def test_run_condition_restarts_unfinished_logs_and_keeps_the_order_with_workers(tmp_path):
+    tasks = [Task(i, "o/shop", "c", ISSUE, "") for i in ("t1", "t2", "t3")]
+    ctx = {task.instance_id: context()["t1"] for task in tasks}
+    RunLogger(tmp_path / "K0" / "t2.jsonl").event("start", instance_id="t2", condition="K0")  # left by an abort
+    llm = FakeLLM([reply_tool("antworte", {"funktionen": ["apply_discount"]})] * 3)
+    recs = run_condition("K0", tasks, ctx, llm, tmp_path, words, workers=2)
+    assert [r["instance_id"] for r in recs] == ["t1", "t2", "t3"] and {r["status"] for r in recs} == {"ok"}
+    kinds = [json.loads(line)["kind"] for line in (tmp_path / "K0" / "t2.jsonl").read_text().splitlines()]
+    assert kinds.count("start") == 1 and kinds[-1] == "result"
+    assert run_condition("K0", tasks, ctx, FakeLLM([]), tmp_path, words, limit=2) == recs[:2]
+
+def test_evaluate_run_scores_only_ok_runs():
+    ctx = context()["t1"]
+    result = RunResult("t1", "K4", ("`apply_discount`", "nonsense", "shop/api.py::create_order"), "ok", 3, 100, 20, 1,
+                       2.5)
+    assert evaluate_run(result, ctx.labels, ctx.root, ctx.graph) == {
+        "instance_id": "t1", "condition": "K4", "status": "ok",
+        "answer": ["shop/pricing.py::apply_discount", "shop/api.py::create_order"],
+        "acc1": True, "acc5": True, "acc10": True, "facc5": True, "tokens": 120, "steps": 3, "seconds": 2.5,
+        "map_calls": 1}
+    failed = evaluate_run(replace(result, status="budget"), ctx.labels, ctx.root, ctx.graph)
+    assert [failed[key] for key in ("acc1", "acc5", "acc10", "facc5")] == [False] * 4
+
+def test_round_robin_takes_the_repos_in_turns():
+    ids = [("b-2", "o/b"), ("a-1", "o/a"), ("b-1", "o/b"), ("c-1", "o/c"), ("a-3", "o/a"), ("a-2", "o/a")]
+    tasks = [Task(iid, repo, "c", "", "") for iid, repo in ids]
+    assert [t.instance_id for t in round_robin(tasks)] == ["a-1", "b-1", "c-1", "a-2", "b-2", "a-3"]
+
+@pytest.mark.parametrize("status, body, message", [
+    (200, {"status": "ok"}, None),
+    (200, {"family": "qwen4", "loaded": True}, None),
+    (200, {"family": "qwen4", "loaded": False}, "Engine nicht geladen: `curl -X POST {url}/load`"),
+    (503, {"error": "Loading model"}, "HTTP 503"),
+])
+def test_check_health(server, status, body, message):
+    stub = server(health=(status, body))
+    if message is None:
+        check_health(stub.url)
+    else:
+        with pytest.raises(ServerDown, match=message.format(url=stub.url).replace("`", "")[:20]):
+            check_health(stub.url)
+    with pytest.raises(ServerDown):
+        check_health(closed_port_url())
+
+def test_sha256_path_hashes_a_directory_by_its_sorted_listing(tmp_path):
+    (tmp_path / "pack" / "sub").mkdir(parents=True)
+    (tmp_path / "pack" / "z.txt").write_text("z")
+    (tmp_path / "pack" / "sub" / "a.txt").write_text("a")
+    (tmp_path / "m.gguf").write_bytes(b"gguf")
+    sha = lambda data: hashlib.sha256(data).hexdigest()
+    listing = f"sub/a.txt  {sha(b'a')}\nz.txt  {sha(b'z')}\n".encode()
+    assert sha256_path(tmp_path / "pack") == sha(listing) and sha256_path(tmp_path / "m.gguf") == sha(b"gguf")
+    assert named_sha256([tmp_path / "pack", tmp_path / "m.gguf"]) == f"m.gguf={sha(b'gguf')}, pack={sha(listing)}"
+
+def test_jsonl_appends_survive_a_line_cut_off_by_an_abort(tmp_path):
+    path = tmp_path / "stats.jsonl"
+    path.write_text('{"instance_id": "a"}\n{"instance_id": "b", "sec')  # the process died during an append
+    pipeline.append_jsonl(path, {"instance_id": "c"})
+    assert pipeline.read_jsonl(path) == [{"instance_id": "a"}, {"instance_id": "c"}]
+
+def test_k1_takes_the_smallest_budget_that_names_k_stations(monkeypatch):
+    g = build_graph(FIX)
+    sample = (FIXDIR / "aider_sample.txt").read_text()
+    budgets = []
+    monkeypatch.setattr(pipeline, "run_aider_map", lambda root, map_tokens: budgets.append(map_tokens) or sample)
+    assert k1_scores(FIX, g) == (aider_scores(sample, g), {"source": "aider", "map_tokens": 12000, "error": None})
+    assert budgets == [3000, 6000, 12000]  # the sample names 3 functions, k is 30
+    monkeypatch.setattr(pipeline, "choose_k", lambda n: 3)
+    budgets.clear()
+    assert k1_scores(FIX, g)[1]["map_tokens"] == 3000 and budgets == [3000]
+
+def test_k1_falls_back_to_pagerank_when_aider_fails(monkeypatch):
+    g = build_graph(FIX)
+    def broken(root, map_tokens):
+        raise RuntimeError("aider kaputt")
+    monkeypatch.setattr(pipeline, "run_aider_map", broken)
+    info = {"source": "pagerank", "map_tokens": None, "error": "aider kaputt"}
+    assert k1_scores(FIX, g) == (pagerank_scores(g), info)
+    monkeypatch.setattr(pipeline, "run_aider_map", lambda root, map_tokens: "andere.py:\n│def x():\n")
+    assert k1_scores(FIX, g)[1]["source"] == "pagerank"  # aider ran but named no function of the graph
+
+class K3Model:
+    """LLM for K3: one sentence per file summary; a selection gets all offered ids in their order."""
+
+    def __init__(self):
+        self.calls = 0
+
+    def chat(self, messages, tools=None, max_tokens=1024):
+        self.calls += 1
+        prompt = messages[-1]["content"]
+        text = json.dumps(offered_ids(prompt)) if "JSON-Liste" in prompt else "Eine Datei des Shops."
+        return LLMReply(text, (), 10, 2)
+
+def test_k3_picks_per_time_bucket_and_anew_when_stations_are_lost(tmp_path):
+    billing = (FIX / "shop" / "billing.py").read_text().split("\ndef render_pdf")[0] + "\n"
+    cache, commits = make_mirror(tmp_path, {"shop/billing.py": billing}, {}, {})  # render_pdf gone from day 2 on
+    wd = Workdir(tmp_path / "work")
+    tasks = [Task(f"t{day}", "o/shop", commit, ISSUE, "") for day, commit in enumerate(commits, start=1)]
+    for task in tasks:
+        tree = pipeline.checkout(pipeline.github_url(task.repo), task.base_commit, cache)
+        write_json(wd.graph_file(task.instance_id), build_graph(tree).to_json())
+    model = K3Model()
+    assert build_k3_maps(tasks, wd, cache, model, words) == 4
+    records = pipeline.read_jsonl(wd.build_file("K3"))
+    # buckets by time: (day 1, day 2), day 3, day 4 with references days 1, 3, 4; summaries at the middle, day 2
+    assert [(r["step"], r.get("commit")) for r in records if r["step"] != "map"] == [
+        ("summaries", commits[1]), ("selection", commits[0]), ("selection", commits[2]), ("selection", commits[3])]
+    maps = {r["instance_id"]: r for r in records if r["step"] == "map"}
+    assert [maps[t]["reselected"] for t in ("t1", "t2", "t3", "t4")] == [False, True, False, False]
+    assert maps["t2"]["survival"] == pytest.approx(6 / 7) and maps["t2"]["llm"]["files"] == 5
+    stations = {t.instance_id: {s.node_id for s in wd.map("K3", t.instance_id).stations} for t in tasks}
+    assert "shop/billing.py::render_pdf" in stations["t1"] and "shop/billing.py::render_pdf" not in stations["t2"]
+    assert pipeline.read_json(wd.map_file("K3", "t1"))["tokens"] > 0
+    calls = model.calls
+    assert build_k3_maps(tasks, wd, cache, FakeLLM([]), words) == 0 and model.calls == calls
+    (wd.map_file("K3", "t3")).unlink()
+    assert build_k3_maps(tasks, wd, cache, FakeLLM([]), words) == 1  # summaries and picks come from their files
+
+# --- CLI ---
+
+def workdir_with_tasks(root, splits=("dev", "test", "reserve_a", "reserve_b")):
+    wd = Workdir(root)
+    root.mkdir(parents=True, exist_ok=True)
+    for split in splits:
+        save_tasks_jsonl([Task(f"{split}-1", "o/shop", "c" * 40, ISSUE, "")], wd.tasks_file(split))
+    return wd
+
+def test_run_on_the_test_split_needs_a_preregistration(tmp_path, capsys):
+    wd = workdir_with_tasks(tmp_path / "work")
+    assert main(["--work", str(wd.root), "run", "--split", "test", "--condition", "K1"]) == 1
+    assert "Vorregistrierung" in capsys.readouterr().err
+
+def test_run_ends_with_exit_code_2_while_the_engine_is_not_loaded(tmp_path, server, capsys):
+    wd = workdir_with_tasks(tmp_path / "work")
+    g = build_graph(FIX)
+    write_json(wd.graph_file("dev-1"), g.to_json())  # K0 needs no maps
+    write_json(wd.labels_file("dev-1"), label_task("dev-1", "o/shop", ISSUE, FIXES, g).to_json())
+    stub = server(health=(200, {"loaded": False}))
+    assert main(["--work", str(wd.root), "--server", stub.url, "run", "--split", "dev", "--condition", "K0"]) == 2
+    assert capsys.readouterr().err == (f"{cli.SERVER_DOWN}\nEngine nicht geladen: `curl -X POST {stub.url}/load`\n")
+    argv = ["--work", str(wd.root), "--server", closed_port_url(), "run", "--split", "dev", "--condition", "K0"]
+    assert main(argv) == 2
+
+@pytest.fixture
+def frozen(tmp_path, monkeypatch, server):
+    """A git repo as working directory with a work dir (ignored) frozen by freeze against a stand-in server."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    git(repo, "init", "-q")
+    (repo / ".gitignore").write_text("work/\ncache/\n")
+    (repo / "code.py").write_text("x = 1\n")
+    commit = commit_all(repo, "Code")
+    monkeypatch.chdir(repo)
+    wd = workdir_with_tasks(repo / "work")
+    g = build_graph(FIX)
+    write_json(wd.graph_file("test-1"), g.to_json())  # what a K0 run of test-1 needs
+    write_json(wd.labels_file("test-1"), label_task("test-1", "o/shop", ISSUE, FIXES, g).to_json())
+    tree = repo / "cache" / "trees" / f"o__shop@{'c' * 12}"
+    shutil.copytree(FIX, tree)
+    (tree / ".liniennetz-ok").touch()  # checkout finds the tree without git
+    (tmp_path / "pack" / "tokenizer").mkdir(parents=True)
+    (tmp_path / "pack" / "tokenizer" / "chat_template.jinja").write_text("{{ messages }}")
+    (tmp_path / "trunk.gguf").write_bytes(b"GGUF")
+    (tmp_path / "strata.json").write_text("{}")
+    (tmp_path / "record").mkdir()
+    (tmp_path / "record" / "health.json").write_text('{"loaded": true}')
+    stub = server()
+    args = ["--work", "work", "--server", stub.url, "freeze", "--gguf", str(tmp_path / "trunk.gguf"), "--gguf",
+            str(tmp_path / "pack"), "--server-cmd", "rig/start-strata.sh", "--engine-config",
+            str(tmp_path / "strata.json"), "--attach", str(tmp_path / "record")]
+    assert main(args) == 0
+    return {"repo": repo, "wd": wd, "stub": stub, "commit": commit, "args": args, "tmp": tmp_path}
+
+def test_freeze_writes_the_preregistration(frozen):
+    tmp, wd = frozen["tmp"], frozen["wd"]
+    entries = read_preregistration(wd.preregistration_file)
+    sha = lambda path: sha256_path(tmp / path)
+    assert entries == {
+        "git_commit": frozen["commit"], "prompt_sha256": prompt_hash(),
+        "test_sha256": sha256_file(wd.tasks_file("test")), "reserve_a_sha256": sha256_file(wd.tasks_file("reserve_a")),
+        "reserve_b_sha256": sha256_file(wd.tasks_file("reserve_b")),
+        "model_sha256": f"pack={sha('pack')}, trunk.gguf={sha('trunk.gguf')}",
+        "engine_config_sha256": sha("strata.json"), "attachments_sha256": f"record={sha('record')}",
+        "server_version": "b5000-abc123", "server_model_path": "/m/qwen4.gguf", "server_cmd": "rig/start-strata.sh",
+        "tool_protocol": "native", "reasoning_effort": "off", "token_counter": f"server {frozen['stub'].url}/tokenize",
+        "primary": "all", "workers": "1"}
+    assert "## Entscheidungsregel G0" in wd.preregistration_file.read_text()
+
+def test_freeze_refuses_a_dirty_tree_and_does_not_overwrite(frozen, capsys):
+    capsys.readouterr()
+    assert main(frozen["args"]) == 1 and "--force" in capsys.readouterr().err
+    (frozen["repo"] / "notiz.txt").write_text("offen")
+    assert main([*frozen["args"], "--force"]) == 1 and "Uncommittete Änderungen" in capsys.readouterr().err
+
+def edit_counter(frozen):
+    path = frozen["wd"].preregistration_file
+    path.write_text(path.read_text().replace("/tokenize", "/v1/messages/count_tokens"))
+
+@pytest.mark.parametrize("change, options, code, message", [
+    (None, [], 0, "K0: 1 Läufe (ok 1)"),  # nothing differs: the run starts
+    (None, ["--tool-protocol", "text"], 1, "--tool-protocol text widerspricht dem eingefrorenen Wert native"),
+    (None, ["--reasoning-effort", "high"], 1, "--reasoning-effort high widerspricht dem eingefrorenen Wert off"),
+    (None, ["--workers", "2"], 1, "--workers 2 widerspricht dem eingefrorenen Wert 1"),
+    (edit_counter, [], 1, "/v1/messages/count_tokens"),
+    (lambda f: f["wd"].tasks_file("test").write_text(""), [], 1, "test.jsonl"),
+    (lambda f: (f["repo"] / "notiz.txt").write_text("offen"), [], 1, "Uncommittete Änderungen"),
+    (lambda f: ((f["repo"] / "code.py").write_text("x = 2\n"), commit_all(f["repo"], "Fix")), [], 1,
+     "seit dem eingefrorenen Commit"),
+])
+def test_run_on_test_refuses_what_differs_from_the_freeze(frozen, capsys, change, options, code, message):
+    if change is not None:
+        change(frozen)
+    capsys.readouterr()
+    common, own = ([], options) if options[:1] == ["--workers"] else (options, [])
+    argv = ["--work", "work", "--server", frozen["stub"].url, *common, "run", "--split", "test", "--condition", "K0",
+            *own]
+    assert main(argv) == code
+    out, err = capsys.readouterr()
+    assert message in (out if code == 0 else err)
+    if change is edit_counter:
+        assert f"{frozen['stub'].url}/tokenize" in err
+
+def test_report_on_a_work_dir_with_finished_logs(tmp_path, capsys):
+    wd, cache = Workdir(tmp_path / "work"), tmp_path / "cache"
+    g = build_graph(FIX)
+    tasks = [Task(f"t{i}", "o/shop", "c" * 40, ISSUE, "") for i in range(1, 6)]
+    wd.root.mkdir()
+    save_tasks_jsonl(tasks[:4], wd.tasks_file("test"))
+    save_tasks_jsonl(tasks[4:], wd.tasks_file("reserve_a"))
+    tree = cache / "trees" / f"o__shop@{'c' * 12}"
+    tree.mkdir(parents=True)
+    (tree / ".liniennetz-ok").touch()  # checkout finds the tree without git
+    hits = {"K1": {"t1", "t5"}, "K3": {"t1", "t2"}, "K4": {"t1", "t2", "t3", "t5"}}
+    for task in tasks:
+        iid = task.instance_id
+        write_json(wd.graph_file(iid), g.to_json())
+        write_json(wd.labels_file(iid), label_task(iid, task.repo, ISSUE, FIXES, g).to_json())
+        write_json(wd.map_file("K1", iid), {"kind": "K1", "stations": [], "lines": [], "tokens": 0,
+                                            "source": "pagerank" if iid == "t4" else "aider", "map_tokens": 3000})
+        for condition, ids in hits.items():
+            split = "reserve_a" if iid == "t5" else "test"
+            answer = ("apply_discount",) if iid in ids else ("save_order",)
+            result = RunResult(iid, condition, answer, "ok", 2, 100, 10, 0, 1.0)
+            RunLogger(wd.runs(split) / condition / f"{iid}.jsonl").event("result", **result.to_json())
+    RunLogger(wd.runs("test") / "K0" / "t1.jsonl").event("start", instance_id="t1", condition="K0")  # unfinished
+    wd.preregistration_file.write_text(preregistration_text({"git_commit": "abc", "primary": "all"}))
+    assert main(["--work", str(wd.root), "--cache", str(cache), "report", "--split", "test"]) == 0
+    md = (wd.root / "report.md").read_text()
+    assert capsys.readouterr().out == md
+    assert "| K1 | 4 | 25.0 | 25.0 | 25.0 | 25.0 | 110 | 2.0 | 1.0 | 0.0 |" in md and "| K0 |" not in md
+    assert "- K4 − K1: +50.0 Punkte" in md and "- Urteil: **" in md
+    assert "- g0_basis: 4 gemeinsame Aufgaben von K1, K3 und K4" in md
+    assert "- git_commit: abc" in md and "- k1_source: aider 3, pagerank 1" in md and "- splits: test" in md
+    assert main(["--work", str(wd.root), "--cache", str(cache), "report", "--split", "test", "--with-reserve"]) == 0
+    md = (wd.root / "report.md").read_text()
+    assert "| K1 | 5 | 40.0 |" in md and "- splits: test+reserve_a" in md
+    wd.preregistration_file.write_text(preregistration_text({"git_commit": "abc", "primary": "hard"}))
+    assert main(["--work", str(wd.root), "--cache", str(cache), "report", "--split", "test"]) == 0
+    md = (wd.root / "report.md").read_text()
+    assert "- g0_basis: 4 gemeinsame Aufgaben von K1, K3 und K4, nur schwere Fälle" in md
+
+def gym_tasks(commit):
+    kinds = [("d1", "discount"), ("d2", "discount"), ("s1", "inside_body"), ("s2", "inside_body"),
+             ("m", "module_only"), ("n", "new_function")]
+    return [Task(f"o__shop-{key}", "o/shop", commit, ISSUE, PATCH[patch]) for key, patch in kinds]
+
+def test_runbook_commands_on_the_fixture_repo(tmp_path, monkeypatch, server, capsys):
+    cache, (commit,) = make_mirror(tmp_path)
+    monkeypatch.setattr(cli, "load_swe_gym", lambda: gym_tasks(commit))
+    def no_aider(root, map_tokens):
+        raise RuntimeError("aider fehlt")
+    monkeypatch.setattr(pipeline, "run_aider_map", no_aider)  # in this process: --jobs 1 below
+    stub, wd = server(), Workdir(tmp_path / "work")
+
+    def run(*args):
+        code = main(["--work", str(wd.root), "--cache", str(cache), "--server", stub.url, "--jobs", "1", *args])
+        return code, capsys.readouterr().out
+
+    code, out = run("select", "--repos", "o/shop", "--sizes", "dev=2,test=2,reserve_a=0,reserve_b=0")
+    assert code == 0 and "keine Fix-Funktion: 2" in out and "| o/shop | 2 | 2 | 0 | 0 |" in out
+    assert [len(wd.tasks(s)) for s in ("dev", "test", "reserve_a", "reserve_b", "excluded")] == [2, 2, 0, 0, 2]
+    assert sorted(len(fixes) for fixes in wd.fixes().values()) == [0, 0, 1, 1, 1, 1]
+    assert run("select")[1].startswith("Aufteilung liegt schon vor")
+    code, out = run("graphs", "--jobs", "2")
+    assert code == 0 and "100.0 % (4 von 4)" in out and len(pipeline.read_jsonl(wd.graph_stats_file)) == 4
+    code, out = run("graphs", "--resolver", "jedi")  # runbook: below 0.80 Jedi precision, rebuild with Jedi
+    assert code == 0 and "Straßennetze: 4 gebaut" in out and "--force" in out
+    assert {s["resolver"] for s in pipeline.read_jsonl(wd.graph_stats_file)[4:]} == {"jedi"}
+    assert "Straßennetze: 0 gebaut, 4 schon vorhanden." in run("graphs")[1]
+    code, out = run("labels")
+    assert code == 0 and "| o/shop | 4 | 2 | 50.0 |" in out  # save_order lies 2 calls from create_order
+    code, out = run("labels", "--sample", "1")
+    assert code == 0 and "Fix-Funktionen:" in out and "Patch:" in out
+    for kind in ("K1", "K4", "K4s", "K3"):
+        assert run("maps", "--kind", kind)[0] == 0
+    code, out = run("maps", "--kind", "K4")
+    assert "Karten K4: 0 gebaut, 4 schon vorhanden." in out and "K1-Quelle: pagerank 4" in out
+    code, out = run("coverage")
+    assert code == 0 and pipeline.read_json(wd.root / "coverage.json")["summary"]["K4"]["tasks"] == 4
+    assert run("coverage")[1].startswith("Abdeckung liegt schon vor")
+    code, out = run("probe-tools")
+    assert code == 0 and "20 von 20" in out and "Tokens pro Sekunde" in out
+    code, out = run("run", "--split", "dev", "--condition", "all")
+    assert code == 0 and len(list(wd.runs("dev").glob("*/*.jsonl"))) == 2 * 5
+    code, out = run("report", "--split", "dev")
+    assert code == 0 and "| K4 | 2 |" in out and "| K0 | 2 |" in out and "- k1_source: pagerank 2" in out
+    code, out = run("check-determinism", "--n", "2")
+    assert code == 0 and "Übereinstimmung von K0 auf 2 Dev-Aufgaben: 1.00" in out

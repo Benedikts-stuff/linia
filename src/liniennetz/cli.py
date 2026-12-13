@@ -1,0 +1,768 @@
+"""Commands of the Phase 0 runbook: liniennetz [options] <command> [options].
+
+Each command reads and writes the work directory (--work, see pipeline.Workdir) and may be started again: finished
+results are kept unless --force. Exit codes: 0 done, 1 refused (the message says why), 2 server not reachable (a new
+start resumes).
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import random
+import shutil
+import subprocess
+import sys
+from collections import Counter, defaultdict
+from collections.abc import Callable, Sequence
+from concurrent.futures import ProcessPoolExecutor, as_completed
+from dataclasses import dataclass, replace
+from functools import partial
+from pathlib import Path
+from statistics import mean
+from typing import Any
+from urllib.parse import urlsplit
+
+from liniennetz.config import CONDITIONS, K0_SUBSAMPLE, K4S_SUBSAMPLE, MAX_FIX_FUNCTIONS, SEED, SPLIT_SIZES
+from liniennetz.data.repos import CommitNotFound, checkout, commit_time, github_url
+from liniennetz.data.select import Selection, select_tasks, subsample, write_selection
+from liniennetz.data.tasks import Task, load_swe_gym, load_tasks_jsonl, save_tasks_jsonl
+from liniennetz.eval.gate import G0Result, g0_decision
+from liniennetz.eval.report import build_report
+from liniennetz.graph.resolve import jedi_precision
+from liniennetz.harness.agent import prompt_hash
+from liniennetz.harness.llm import ServerDown, engine_marker
+from liniennetz.harness.log import RunLogger
+from liniennetz.pipeline import (MAP_KINDS, PAST_MAP, Meter, ServerCounter, Workdir, agreement, append_jsonl,
+                                 build_k3_maps, build_map_file, build_task_graph, check_health, coverage_of_task,
+                                 evaluate_run, label_target, load_context, logged_result, make_client, named_sha256,
+                                 preregistration_text, probe_tools, read_json, read_jsonl, read_preregistration,
+                                 round_robin, run_condition, server_props, sha256_file, sha256_path, task_fixes,
+                                 write_json, write_jsonl)
+
+SERVER_DOWN = "Server nicht erreichbar, Lauf abgebrochen; ein neuer Start setzt fort."
+_SPLITS = ("dev", "test", "reserve_a", "reserve_b")
+_FROZEN_SPLITS = ("test", "reserve_a", "reserve_b")  # run only after the freeze
+_MAPPED_SPLITS = ("dev", "test", "reserve_a")
+_MAPLESS = "K0"
+_SUBSAMPLES = {"K0": K0_SUBSAMPLE, "K4s": K4S_SUBSAMPLE}  # conditions that run on part of the test split
+_BLOCK = 10  # tasks per block of run, so that partial results stay paired
+_COUNT_PROBE = "Liniennetz"  # counted once to find the counter's endpoint
+_EDGE_SAMPLE = 100
+_PROBE_MIN_VALID = 19
+_ISSUE_LINES, _PATCH_LINES = 15, 60
+# Common options may come before or after the command; parse_args leaves out those not given (SUPPRESS).
+_DEFAULTS = {"work": Path("data/phase0"), "cache": Path("cache"), "server": "http://localhost:8080",
+             "tool_protocol": None, "reasoning_effort": None, "jobs": min(8, os.cpu_count() or 1)}
+
+
+class Refused(Exception):
+    """A step does not start or stops early; the message says why and what to do."""
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _parser().parse_args(argv)
+    for key, value in _DEFAULTS.items():
+        if not hasattr(args, key):
+            setattr(args, key, value)
+    args.server = args.server.rstrip("/")
+    try:
+        return args.handler(args)
+    except ServerDown as error:
+        print(f"{SERVER_DOWN}\n{error}", file=sys.stderr)
+        return 2
+    except (Refused, CommitNotFound) as error:
+        print(error, file=sys.stderr)
+        return 1
+
+
+# --- commands -----------------------------------------------------------------------------------------------------
+
+
+def cmd_select(args: argparse.Namespace) -> int:
+    """Fix functions of all SWE-Gym tasks, then the split into dev, test and the reserves."""
+    wd = Workdir(args.work)
+    sums = wd.root / "SHA256SUMS"
+    if sums.exists() and not args.force:
+        print(f"Aufteilung liegt schon vor ({sums}); --force teilt neu auf.")
+        _print_selection(Selection(**{name: wd.tasks(name) for name in (*_SPLITS, "excluded")}), wd.fixes())
+        return 0
+    tasks = load_swe_gym()
+    if args.repos:
+        if missing := sorted(set(args.repos) - {task.repo for task in tasks}):
+            raise Refused(f"Nicht in SWE-Gym: {', '.join(missing)}")
+        tasks = [task for task in tasks if task.repo in args.repos]
+    fixes = _all_fixes(tasks, wd, args.cache, reuse=not args.force)
+    try:
+        selection = select_tasks(tasks, fixes, {**SPLIT_SIZES, **(args.sizes or {})})
+    except ValueError as error:  # more tasks asked for than there are
+        raise Refused(str(error)) from None
+    write_selection(selection, wd.root)
+    _print_selection(selection, fixes)
+    return 0
+
+
+def cmd_graphs(args: argparse.Namespace) -> int:
+    """Straßennetze of the tasks of all splits, with the parse share of the patched files and build times.
+
+    A resolver given explicitly also rebuilds the graphs that another resolver built.
+    """
+    wd = Workdir(args.work)
+    tasks = _split_tasks(wd, _SPLITS)
+    resolver = args.resolver or "name"
+    built_with = {s["instance_id"]: s["resolver"] for s in _graph_stats(wd, tasks)}
+    replaced = {iid for iid, used in built_with.items() if args.resolver and used != resolver}
+    todo = [task for task in tasks
+            if args.force or task.instance_id in replaced or not wd.graph_file(task.instance_id).exists()]
+    _fetch_commits(todo, args.cache)
+    _each(build_task_graph, [(task, wd, args.cache, resolver) for task in todo], args.jobs, "graphs")
+    print(f"Straßennetze: {len(todo)} gebaut, {len(tasks) - len(todo)} schon vorhanden.")
+    if replaced:
+        print(f"{len(replaced)} Straßennetze mit dem Resolver {resolver} neu gebaut: Labels und Karten bauen darauf "
+              f"auf, also `liniennetz labels --force` und `liniennetz maps --kind … --force` wiederholen.")
+    stats = _graph_stats(wd, tasks)
+    changed, parsed = sum(s["changed_py"] for s in stats), sum(s["parsed_py"] for s in stats)
+    print(f"Vom Patch geänderte Python-Dateien, die sich parsen lassen: {_percent(parsed, changed)} "
+          f"({parsed} von {changed})")
+    if stats:
+        slowest = max(stats, key=lambda s: s["seconds"])
+        print(f"Bauzeit je Aufgabe: Mittel {mean(s['seconds'] for s in stats):.1f} s, "
+              f"Maximum {slowest['seconds']:.1f} s ({slowest['instance_id']})")
+    return 0
+
+
+def cmd_labels(args: argparse.Namespace) -> int:
+    """Labels of all tasks and of their ideal-map pools; with --sample, N dev tasks to check by hand."""
+    wd = Workdir(args.work)
+    tasks = _split_tasks(wd, _SPLITS)
+    targets = tasks
+    if args.sample:
+        dev = wd.tasks("dev")
+        targets = random.Random(SEED).sample(dev, min(args.sample, len(dev)))
+    _require(wd.graph_file, targets, "Straßennetze", "liniennetz graphs")
+    _require_paths([wd.fixes_file, wd.pool_file], "Fix-Funktionen", "liniennetz select")
+    todo = [task for task in targets if args.force or not wd.labels_file(task.instance_id).exists()]
+    if todo:
+        fixes = wd.fixes()
+        pools: dict[str, list[Task]] = defaultdict(list)
+        for task in load_tasks_jsonl(wd.pool_file):
+            pools[task.repo].append(replace(task, patch=""))  # labels need no patches; less to send to the pool
+
+        def pool_fixes(task: Task) -> dict[str, list[str]]:
+            return {other.instance_id: fixes[other.instance_id] for other in [*pools[task.repo], task]}
+
+        jobs = [(task, pools[task.repo], pool_fixes(task), wd) for task in todo]
+        _each(label_target, jobs, args.jobs, "labels")
+    if args.sample:
+        _print_sample(wd, targets)
+    else:
+        print(f"Labels: {len(todo)} gebaut, {len(targets) - len(todo)} schon vorhanden.")
+        _print_hard_shares(wd, tasks)
+    return 0
+
+
+def cmd_maps(args: argparse.Namespace) -> int:
+    """Maps of one kind for dev, test and reserve A; then station counts and tokens of all kinds."""
+    wd = Workdir(args.work)
+    tasks = _split_tasks(wd, _MAPPED_SPLITS)
+    _require(wd.graph_file, tasks, "Straßennetze", "liniennetz graphs")
+    if args.kind in ("K4", "K4s"):
+        _require(wd.labels_file, tasks, "Labels", "liniennetz labels")
+    if args.kind == "K3":
+        llm = make_client(args.server, _protocol(args), _effort(_effort_name(args)))
+        built = build_k3_maps(tasks, wd, args.cache, llm, ServerCounter(args.server), args.force)
+    else:
+        todo = [task for task in tasks if args.force or not wd.map_file(args.kind, task.instance_id).exists()]
+        if args.kind == "K1":
+            _fetch_commits(todo, args.cache)
+        jobs = [(args.kind, task, wd, args.cache, args.server) for task in todo]
+        _each(build_map_file, jobs, args.jobs, f"maps {args.kind}")
+        built = len(todo)
+    print(f"Karten {args.kind}: {built} gebaut, {len(tasks) - built} schon vorhanden.")
+    _print_map_summary(wd, tasks)
+    return 0
+
+
+def cmd_coverage(args: argparse.Namespace) -> int:
+    """Offline-Vortest: share of the tasks whose fix functions each kind of map covers."""
+    wd = Workdir(args.work)
+    path = wd.root / "coverage.json"
+    if path.exists() and not args.force:
+        print(f"Abdeckung liegt schon vor ({path}); --force rechnet neu.")
+        _print_coverage(read_json(path)["summary"])
+        return 0
+    tasks = _split_tasks(wd, _MAPPED_SPLITS)
+    _require(wd.labels_file, tasks, "Labels", "liniennetz labels")
+    pool = load_tasks_jsonl(wd.pool_file)
+    times = _commit_times([*pool, *tasks], args.cache)
+    count = ServerCounter(args.server)
+    rows = {}
+    for done, task in enumerate(tasks, start=1):
+        earlier = {p.instance_id for p in pool
+                   if p.repo == task.repo and times[p.instance_id] < times[task.instance_id]}
+        rows[task.instance_id] = coverage_of_task(task, wd, count, earlier)
+        _progress("coverage", done, len(tasks))
+    summary = {}
+    for kind in (*MAP_KINDS, PAST_MAP):
+        flags = [row[kind] for row in rows.values() if kind in row]
+        share = sum(flags) / len(flags) if flags else None
+        summary[kind] = {"tasks": len(flags), "covered": sum(flags), "share": share}
+    write_json(path, {"summary": summary, "tasks": rows})
+    _print_coverage(summary)
+    return 0
+
+
+def cmd_check_edges(args: argparse.Namespace) -> int:
+    """Jedi precision of the name graph on 100 edges each of two repos (drawn with the seed), first dev task each."""
+    wd = Workdir(args.work)
+    dev = _split_tasks(wd, ("dev",))
+    repos = sorted({task.repo for task in dev})
+    shares = []
+    for repo in sorted(random.Random(SEED).sample(repos, min(2, len(repos)))):
+        task = min((task for task in dev if task.repo == repo), key=lambda task: task.instance_id)
+        _require(wd.graph_file, [task], "Straßennetze", "liniennetz graphs")
+        graph = wd.graph(task.instance_id)
+        share = jedi_precision(checkout(github_url(repo), task.base_commit, args.cache), graph, sample=_EDGE_SAMPLE)
+        edges = min(_EDGE_SAMPLE, sum(map(len, graph.edges.values())))
+        print(f"{repo} ({task.instance_id}): Jedi bestätigt {share:.2f} von {edges} Kanten")
+        shares.append(share)
+    if shares:
+        print(f"Jedi-Präzision im Mittel: {mean(shares):.2f} (Ziel: mindestens 0.80)")
+    return 0
+
+
+def cmd_probe_tools(args: argparse.Namespace) -> int:
+    """Tool probe against the server, and its decode speed."""
+    protocol = _protocol(args)
+    meter = Meter(make_client(args.server, protocol, _effort(_effort_name(args))))
+    valid, total = probe_tools(meter)
+    print(f"Gültige Werkzeugaufrufe ({protocol}): {valid} von {total}")
+    speed = meter.completion_tokens / meter.seconds if meter.seconds else 0.0
+    print(f"Tokens pro Sekunde: {speed:.1f} ({meter.completion_tokens} Tokens in {meter.seconds:.1f} s)")
+    if valid < _PROBE_MIN_VALID:
+        print(f"Weniger als {_PROBE_MIN_VALID} gültig: Chat-Template prüfen, dann mit --tool-protocol text "
+              "wiederholen.")
+    return 0
+
+
+def cmd_check_determinism(args: argparse.Namespace) -> int:
+    """K0 twice on the first n dev tasks (in turns over the repos), in separate folders, and their agreement."""
+    wd = Workdir(args.work)
+    tasks = round_robin(_split_tasks(wd, ("dev",)))[: args.n]
+    _require_inputs(wd, {"K0": tasks})
+    check_health(args.server)
+    count = ServerCounter(args.server)
+    llm = make_client(args.server, _protocol(args), _effort(_effort_name(args)))
+    ctx = {task.instance_id: load_context(wd, args.cache, task, ()) for task in tasks}
+    folders = [wd.root / "runs" / "determinism" / name for name in ("a", "b")]
+    if args.force:
+        for folder in folders:
+            shutil.rmtree(folder, ignore_errors=True)
+    marker = partial(engine_marker, args.server)
+    first, second = (run_condition("K0", tasks, ctx, llm, folder, count, marker=marker) for folder in folders)
+    print(f"Übereinstimmung von K0 auf {len(tasks)} Dev-Aufgaben: {agreement(first, second):.2f}")
+    return 0
+
+
+def cmd_freeze(args: argparse.Namespace) -> int:
+    """Preregistration with the hashes and settings that the test runs must keep."""
+    wd = Workdir(args.work)
+    path = wd.preregistration_file
+    if path.exists() and not args.force:
+        raise Refused(f"Vorregistrierung liegt schon vor ({path}); --force schreibt sie neu.")
+    top = _git_top()
+    _require_clean(top, ignore=path)
+    for given in [*args.gguf, *args.attach, *([args.engine_config] if args.engine_config else [])]:
+        if not given.exists():
+            raise Refused(f"Nicht gefunden: {given}")
+    _require_paths([wd.tasks_file(split) for split in _FROZEN_SPLITS], "Aufgabenlisten", "liniennetz select")
+    count = ServerCounter(args.server)
+    count(_COUNT_PROBE)
+    props = server_props(args.server)
+    print("SHA-256 der Modelldateien und Anhänge wird berechnet; bei großen Dateien dauert das Minuten.",
+          file=sys.stderr, flush=True)
+    meta = {"git_commit": _git(top, "rev-parse", "HEAD").stdout.strip(), "prompt_sha256": prompt_hash(),
+            **{f"{split}_sha256": sha256_file(wd.tasks_file(split)) for split in _FROZEN_SPLITS},
+            "model_sha256": named_sha256(args.gguf), "server_version": str(props.get("build_info") or "unbekannt"),
+            "server_cmd": args.server_cmd, "tool_protocol": _protocol(args), "reasoning_effort": _effort_name(args),
+            "token_counter": f"server {count.endpoint}", "primary": args.primary, "workers": str(args.workers)}
+    if props.get("model_path"):
+        meta["server_model_path"] = str(props["model_path"])
+    if args.engine_config:
+        meta["engine_config_sha256"] = sha256_path(args.engine_config)
+    if args.attach:
+        meta["attachments_sha256"] = named_sha256(args.attach)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(preregistration_text(meta), encoding="utf-8")
+    print(f"Vorregistrierung geschrieben: {path}")
+    print(f'Jetzt committen: git add {path} && git commit -m "Vorregistrierung Phase 0"')
+    return 0
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    """Agent runs of one condition or all, in blocks of _BLOCK tasks taken in turns over the repos."""
+    wd = Workdir(args.work)
+    tasks = _split_tasks(wd, (args.split,))
+    frozen = _guard(args, wd, args.split) if args.split in _FROZEN_SPLITS else None
+    settings = _settings(args, frozen)
+    conditions = CONDITIONS if args.condition == "all" else (args.condition,)
+    members = _members(args.split, tasks, conditions)
+    ordered = [task for task in round_robin(tasks) if any(task.instance_id in members[c] for c in conditions)]
+    ordered = ordered if args.limit is None else ordered[: args.limit]
+    _require_inputs(wd, {c: [task for task in ordered if task.instance_id in members[c]] for c in conditions})
+    check_health(args.server)
+    count = ServerCounter(args.server)
+    count(_COUNT_PROBE)
+    if frozen is not None:
+        _check_counter(frozen, count.endpoint)
+    llm = make_client(args.server, settings.tool_protocol, _effort(settings.reasoning_effort))
+    marker = partial(engine_marker, args.server)
+    statuses: dict[str, Counter[str]] = {condition: Counter() for condition in conditions}
+
+    def map_kinds(task: Task) -> list[str]:
+        return [c for c in conditions if c != _MAPLESS and task.instance_id in members[c]]
+
+    blocks = [ordered[i:i + _BLOCK] for i in range(0, len(ordered), _BLOCK)]
+    for number, block in enumerate(blocks, start=1):
+        ctx = {task.instance_id: load_context(wd, args.cache, task, map_kinds(task)) for task in block}
+        done = []
+        for condition in conditions:
+            if block_tasks := [task for task in block if task.instance_id in members[condition]]:
+                records = run_condition(condition, block_tasks, ctx, llm, wd.runs(args.split), count,
+                                        workers=settings.workers, marker=marker)
+                statuses[condition].update(record["status"] for record in records)
+                done.append(f"{condition} {len(records)}")
+        print(f"Block {number}/{len(blocks)}: {', '.join(done)}", flush=True)
+    for condition in conditions:
+        counts = statuses[condition]
+        detail = ", ".join(f"{status} {n}" for status, n in sorted(counts.items())) or "keine"
+        print(f"{condition}: {sum(counts.values())} Läufe ({detail})")
+    return 0
+
+
+def cmd_report(args: argparse.Namespace) -> int:
+    """Report of the finished runs with the G0 verdict, to report.md and stdout."""
+    wd = Workdir(args.work)
+    splits = [args.split, *(["reserve_a"] if args.with_reserve and args.split != "reserve_a" else [])]
+    records: dict[str, list[dict]] = defaultdict(list)
+    hard: dict[str, bool] = {}
+    repo_of: dict[str, str] = {}
+    for split in splits:
+        for task in _split_tasks(wd, (split,)):
+            logs = {c: wd.runs(split) / c / f"{task.instance_id}.jsonl" for c in CONDITIONS}
+            if finished := {c: log for c, log in logs.items() if RunLogger.finished(log)}:
+                context = load_context(wd, args.cache, task, ())
+                hard[task.instance_id], repo_of[task.instance_id] = context.labels.hard, task.repo
+                for condition, log in finished.items():
+                    records[condition].append(evaluate_run(logged_result(log), context.labels, context.root,
+                                                           context.graph))
+    frozen = read_preregistration(wd.preregistration_file) if wd.preregistration_file.exists() else {}
+    g0, basis = _g0(records, hard, frozen.get("primary", "all"))
+    text = build_report(dict(records), hard, g0, repo_of, _report_meta(wd, splits, frozen, records, basis))
+    (wd.root / "report.md").write_text(text, encoding="utf-8")
+    print(text, end="")
+    return 0
+
+
+# --- parser -------------------------------------------------------------------------------------------------------
+
+
+def _parser() -> argparse.ArgumentParser:
+    common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
+    common.add_argument("--work", type=Path, help="Arbeitsverzeichnis (Standard: data/phase0)")
+    common.add_argument("--cache", type=Path, help="Repo-Cache (Standard: cache)")
+    common.add_argument("--server", help="Inferenzserver ohne /v1 (Standard: http://localhost:8080)")
+    common.add_argument("--tool-protocol", choices=("native", "text"),
+                        help="Werkzeugformat; text hüllt den Client in TextToolAdapter (Standard: native)")
+    common.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh", "none"),
+                        help="Denkaufwand je Anfrage; none sendet keinen (Standard: off)")
+    common.add_argument("--jobs", type=int,
+                        help="Prozesse für graphs, labels und maps K1/K4/K4s (Standard: min(8, CPU-Kerne))")
+    parser = argparse.ArgumentParser(prog="liniennetz", parents=[common],
+                                     description="Messstand Liniennetz Phase 0 (Orakel-Test).")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="BEFEHL")
+
+    def command(name: str, handler: Callable[[argparse.Namespace], int], text: str,
+                force: bool = False) -> argparse.ArgumentParser:
+        sub = commands.add_parser(name, parents=[common], help=text, description=text)
+        sub.set_defaults(handler=handler)
+        if force:
+            sub.add_argument("--force", action="store_true", help="vorhandene Ergebnisse neu bauen")
+        return sub
+
+    select = command("select", cmd_select, "SWE-Gym laden, Fix-Funktionen bestimmen, Aufgaben aufteilen", force=True)
+    select.add_argument("--repos", type=_names, help="nur diese Repos, durch Kommas getrennt (Rauchtest)")
+    select.add_argument("--sizes", type=_sizes, help="Größen der Splits, z. B. dev=3,test=6,reserve_a=1,reserve_b=1")
+    graphs = command("graphs", cmd_graphs, "Straßennetze aller Aufgaben bauen", force=True)
+    graphs.add_argument("--resolver", choices=("name", "jedi"),
+                        help="Auflösung der Aufrufe; ausdrücklich gesetzt baut er auch Straßennetze neu, die ein "
+                             "anderer Resolver gebaut hat (Standard: name)")
+    labels = command("labels", cmd_labels, "Einstiege, Fix-Funktionen und Lösungswege bestimmen", force=True)
+    labels.add_argument("--sample", type=int, metavar="N",
+                        help="N zufällige Dev-Aufgaben zur Prüfung von Hand zeigen")
+    maps = command("maps", cmd_maps, "Karten einer Art für Dev, Test und Reserve A bauen", force=True)
+    maps.add_argument("--kind", choices=MAP_KINDS, required=True)
+    command("coverage", cmd_coverage, "Offline-Vortest: Abdeckung der Fix-Funktionen durch die Karten", force=True)
+    command("check-edges", cmd_check_edges, "Jedi-Präzision der Kanten in zwei Repos")
+    command("probe-tools", cmd_probe_tools, "Werkzeug-Probe gegen den Server, mit Tokens pro Sekunde")
+    determinism = command("check-determinism", cmd_check_determinism,
+                          "K0 zweimal auf Dev-Aufgaben laufen lassen und vergleichen", force=True)
+    determinism.add_argument("--n", type=int, default=30, help="Zahl der Dev-Aufgaben (Standard: 30)")
+    freeze = command("freeze", cmd_freeze, "Vorregistrierung schreiben, vor den Testläufen", force=True)
+    freeze.add_argument("--gguf", type=Path, action="append", required=True, metavar="PFAD",
+                        help="Modelldatei oder -verzeichnis, mehrfach möglich")
+    freeze.add_argument("--server-cmd", required=True, help="Startzeile des Servers")
+    freeze.add_argument("--primary", choices=("all", "hard"), default="all",
+                        help="G0 auf allen Aufgaben oder nur auf den schweren (Standard: all)")
+    freeze.add_argument("--engine-config", type=Path, metavar="PFAD",
+                        help="Startkonfiguration der Engine, etwa die Strata-JSON")
+    freeze.add_argument("--attach", type=Path, action="append", default=[], metavar="PFAD",
+                        help="Aufzeichnung der RIG, Datei oder Verzeichnis, mehrfach möglich")
+    freeze.add_argument("--workers", type=int, default=1, help="Worker der Testläufe (Standard: 1)")
+    run = command("run", cmd_run, "Agentenläufe einer Bedingung oder aller")
+    run.add_argument("--split", choices=_SPLITS, required=True)
+    run.add_argument("--condition", choices=(*CONDITIONS, "all"), required=True)
+    run.add_argument("--limit", type=int, metavar="N", help="nur die ersten N Aufgaben, reihum über die Repos")
+    run.add_argument("--workers", type=int,
+                     help="parallele Läufe (Standard: 1; auf test und den Reserven aus der Vorregistrierung)")
+    report = command("report", cmd_report, "Bericht mit G0-Urteil nach report.md")
+    report.add_argument("--split", choices=_SPLITS, required=True)
+    report.add_argument("--with-reserve", action="store_true", help="Test und Reserve A gemeinsam auswerten")
+    return parser
+
+
+def _names(text: str) -> list[str]:
+    return [name.strip() for name in text.split(",") if name.strip()]
+
+
+def _sizes(text: str) -> dict[str, int]:
+    sizes = {}
+    for item in _names(text):
+        name, _, value = item.partition("=")
+        if name not in _SPLITS or not value.isdigit():
+            raise argparse.ArgumentTypeError(f"ungültige Größe {item!r}; erwartet z. B. dev=3,test=6")
+        sizes[name] = int(value)
+    return sizes
+
+
+def _protocol(args: argparse.Namespace) -> str:
+    return args.tool_protocol or "native"
+
+
+def _effort_name(args: argparse.Namespace) -> str:
+    return args.reasoning_effort or "off"
+
+
+def _effort(name: str) -> str | None:
+    return None if name == "none" else name
+
+
+# --- run guard ----------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class _Settings:
+    tool_protocol: str
+    reasoning_effort: str  # as on the command line: off, low, high, xhigh or none
+    workers: int
+
+
+def _settings(args: argparse.Namespace, frozen: dict[str, str] | None) -> _Settings:
+    if frozen is None:
+        return _Settings(_protocol(args), _effort_name(args), args.workers or 1)
+    return _Settings(_frozen(frozen, "tool_protocol"), _frozen(frozen, "reasoning_effort"),
+                     int(_frozen(frozen, "workers")))
+
+
+def _guard(args: argparse.Namespace, wd: Workdir, split: str) -> dict[str, str]:
+    """Entries of the preregistration; Refused if it is missing or anything differs from the freeze.
+
+    Checked: the split file's SHA-256, options given against their frozen values, uncommitted changes, and files
+    changed since the frozen commit outside the work directory. The token counter is checked once the server is up.
+    """
+    if not wd.preregistration_file.exists():
+        raise Refused(f"Keine Vorregistrierung ({wd.preregistration_file}): {split} läuft erst nach "
+                      f"`liniennetz freeze`.")
+    frozen = read_preregistration(wd.preregistration_file)
+    digest, expected = sha256_file(wd.tasks_file(split)), _frozen(frozen, f"{split}_sha256")
+    if digest != expected:
+        raise Refused(f"SHA-256 von {wd.tasks_file(split).name} ist {digest}, eingefroren ist {expected}.")
+    given = {"tool_protocol": args.tool_protocol, "reasoning_effort": args.reasoning_effort,
+             "workers": None if args.workers is None else str(args.workers)}
+    if conflicts := [f"--{key.replace('_', '-')} {value} widerspricht dem eingefrorenen Wert {_frozen(frozen, key)}"
+                     for key, value in given.items() if value is not None and value != _frozen(frozen, key)]:
+        raise Refused(f"Start verweigert: {'; '.join(conflicts)}.")
+    top = _git_top()
+    _require_clean(top)
+    _require_unchanged(top, _frozen(frozen, "git_commit"), wd.root)
+    return frozen
+
+
+def _frozen(frozen: dict[str, str], key: str) -> str:
+    if key not in frozen:
+        raise Refused(f"Die Vorregistrierung hat keinen Eintrag {key}; neu einfrieren.")
+    return frozen[key]
+
+
+def _check_counter(frozen: dict[str, str], endpoint: str | None) -> None:
+    """Refused unless the token counter uses the frozen endpoint (/tokenize or /v1/messages/count_tokens)."""
+    expected = _frozen(frozen, "token_counter").removeprefix("server ")
+    if urlsplit(expected).path != urlsplit(endpoint or "").path:
+        raise Refused(f"Start verweigert: Der Tokenzähler nutzt {endpoint}, eingefroren ist {expected}.")
+
+
+def _git_top() -> Path:
+    result = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if result.returncode != 0:
+        raise Refused(f"Kein Git-Repository im aktuellen Verzeichnis: {result.stderr.strip()}")
+    return Path(result.stdout.strip())
+
+
+def _git(top: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(["git", *args], cwd=top, capture_output=True, text=True)
+
+
+def _require_clean(top: Path, ignore: Path | None = None) -> None:
+    """Refused if git status shows any change, untracked files included; ignore is left out (e.g. the file to write)."""
+    inside = None if ignore is None else _inside(ignore, top)
+    spec = ["--", ".", f":(exclude){inside}"] if inside else []
+    if lines := _git(top, "status", "--porcelain", *spec).stdout.splitlines():
+        raise Refused(f"Uncommittete Änderungen ({len(lines)}, etwa {lines[0].strip()}): erst committen.")
+
+
+def _require_unchanged(top: Path, commit: str, work: Path) -> None:
+    """Refused if files outside work differ between commit and HEAD."""
+    inside = _inside(work, top)
+    spec = [".", f":(exclude){inside}"] if inside else ["."]
+    diff = _git(top, "diff", "--quiet", commit, "HEAD", "--", *spec)
+    if diff.returncode == 1:
+        raise Refused(f"Start verweigert: Dateien außerhalb von {inside or work} haben sich seit dem eingefrorenen "
+                      f"Commit {commit[:12]} geändert; neu einfrieren.")
+    if diff.returncode != 0:
+        raise Refused(f"git diff {commit[:12]} HEAD fehlgeschlagen: {diff.stderr.strip()}")
+
+
+def _inside(path: Path, top: Path) -> str | None:
+    """path relative to top as POSIX text; None outside top."""
+    try:
+        return path.resolve().relative_to(top.resolve()).as_posix()
+    except ValueError:
+        return None
+
+
+# --- helpers ------------------------------------------------------------------------------------------------------
+
+
+def _all_fixes(tasks: list[Task], wd: Workdir, cache: Path, reuse: bool) -> dict[str, set[str]]:
+    """Fix functions of each task, saved to fixes.jsonl, and the tasks that have any to pool.jsonl.
+
+    Each result is appended at once; with reuse, those of an aborted earlier start are taken over.
+    """
+    known = {iid: set(fixes) for iid, fixes in wd.fixes().items()} if reuse and wd.fixes_file.exists() else {}
+    wd.fixes_file.unlink(missing_ok=True)
+    ordered = sorted(tasks, key=lambda task: (task.repo, task.instance_id))
+    fixes: dict[str, set[str]] = {}
+    for done, task in enumerate(ordered, start=1):
+        iid = task.instance_id
+        fixes[iid] = known[iid] if iid in known else task_fixes(task, cache)
+        append_jsonl(wd.fixes_file, _fixes_record(task, fixes[iid]))
+        _progress("select", done, len(ordered))
+    write_jsonl(wd.fixes_file, [_fixes_record(task, fixes[task.instance_id]) for task in ordered])
+    save_tasks_jsonl([task for task in ordered if fixes[task.instance_id]], wd.pool_file)
+    return fixes
+
+
+def _fixes_record(task: Task, fixes: set[str]) -> dict[str, Any]:
+    return {"instance_id": task.instance_id, "repo": task.repo, "fixes": sorted(fixes)}
+
+
+def _print_selection(selection: Selection, fixes: dict[str, Any]) -> None:
+    reasons = Counter("keine Fix-Funktion" if not fixes[task.instance_id]
+                      else f"mehr als {MAX_FIX_FUNCTIONS} Fix-Funktionen" for task in selection.excluded)
+    print("Ausschlüsse je Grund:" + ("" if reasons else " keine"))
+    for reason, n in sorted(reasons.items()):
+        print(f"- {reason}: {n}")
+    splits = [getattr(selection, name) for name in _SPLITS]
+    repos = sorted({task.repo for tasks in splits for task in tasks})
+    rows = [[repo, *(str(sum(task.repo == repo for task in tasks)) for tasks in splits)] for repo in repos]
+    print("Aufgaben je Split und Repo:")
+    print(_table(["Repo", *_SPLITS], [*rows, ["Summe", *(str(len(tasks)) for tasks in splits)]]))
+
+
+def _print_hard_shares(wd: Workdir, tasks: list[Task]) -> None:
+    counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])  # repo -> [tasks, hard]
+    for task in tasks:
+        if wd.labels_file(task.instance_id).exists():
+            counts[task.repo][0] += 1
+            counts[task.repo][1] += wd.labels(task.instance_id).hard
+    total = [sum(n for n, _ in counts.values()), sum(h for _, h in counts.values())]
+    rows = [[repo, str(n), str(h), _percent(h, n, sign=False)] for repo, (n, h) in sorted(counts.items())]
+    print("Anteil schwerer Fälle je Repo:")
+    print(_table(["Repo", "Aufgaben", "schwer", "Anteil (%)"],
+                 [*rows, ["Summe", str(total[0]), str(total[1]), _percent(total[1], total[0], sign=False)]]))
+
+
+def _print_sample(wd: Workdir, tasks: list[Task]) -> None:
+    for task in tasks:
+        labels = wd.labels(task.instance_id)
+        distance = "–" if labels.distance is None else labels.distance
+        print(f"## {task.instance_id} ({task.repo})")
+        print("Issue (Anfang):")
+        print(_head(task.problem_statement, _ISSUE_LINES))
+        print(f"Einstiege: {', '.join(labels.anchors) or '–'}")
+        print(f"Fix-Funktionen: {', '.join(sorted(labels.fixes))}")
+        print(f"Weg (Abstand {distance}, schwer: {'ja' if labels.hard else 'nein'}): {' > '.join(labels.route)}")
+        print("Patch:")
+        print(_head(task.patch, _PATCH_LINES))
+        print()
+
+
+def _print_map_summary(wd: Workdir, tasks: list[Task]) -> None:
+    rows, sources = [], Counter()
+    for kind in MAP_KINDS:
+        saved = [read_json(path) for task in tasks if (path := wd.map_file(kind, task.instance_id)).exists()]
+        if kind == "K1":
+            sources = Counter(m.get("source", "?") for m in saved)
+        stations = f"{mean(len(m['stations']) for m in saved):.1f}" if saved else "–"
+        rows.append([kind, str(len(saved)), stations, str(max(m["tokens"] for m in saved)) if saved else "–"])
+    print(_table(["Karte", "Karten", "Stationen (Mittel)", "Tokens (max)"], rows))
+    if sources:
+        print("K1-Quelle: " + ", ".join(f"{source} {n}" for source, n in sorted(sources.items())))
+
+
+def _print_coverage(summary: dict[str, dict[str, Any]]) -> None:
+    print(_table(["Karte", "Aufgaben", "abgedeckt", "Anteil (%)"],
+                 [[kind, str(s["tasks"]), str(s["covered"]), _percent(s["covered"], s["tasks"], sign=False)]
+                  for kind, s in summary.items()]))
+
+
+def _members(split: str, tasks: list[Task], conditions: Sequence[str]) -> dict[str, set[str]]:
+    """Instance ids each condition runs on: on test, K0 and K4s only on their subsamples; otherwise all."""
+    def chosen(condition: str) -> list[Task]:
+        if split != "test" or condition not in _SUBSAMPLES:
+            return tasks
+        return subsample(tasks, min(_SUBSAMPLES[condition], len(tasks)))
+    return {condition: {task.instance_id for task in chosen(condition)} for condition in conditions}
+
+
+def _require_inputs(wd: Workdir, by_condition: dict[str, list[Task]]) -> None:
+    """Refused unless graphs, labels and the maps of the map conditions exist for the tasks to run."""
+    tasks = list({task.instance_id: task for tasks in by_condition.values() for task in tasks}.values())
+    _require(wd.graph_file, tasks, "Straßennetze", "liniennetz graphs")
+    _require(wd.labels_file, tasks, "Labels", "liniennetz labels")
+    for condition, condition_tasks in by_condition.items():
+        if condition != _MAPLESS:
+            _require(partial(wd.map_file, condition), condition_tasks, f"Karten {condition}",
+                     f"liniennetz maps --kind {condition}")
+
+
+def _require(path_of: Callable[[str], Path], tasks: list[Task], what: str, step: str) -> None:
+    if missing := [task.instance_id for task in tasks if not path_of(task.instance_id).exists()]:
+        raise Refused(f"{what} fehlen für {len(missing)} von {len(tasks)} Aufgaben, etwa {missing[0]}; zuerst "
+                      f"`{step}`.")
+
+
+def _require_paths(paths: list[Path], what: str, step: str) -> None:
+    if missing := [path for path in paths if not path.exists()]:
+        raise Refused(f"{what} fehlen, etwa {missing[0]}; zuerst `{step}`.")
+
+
+def _split_tasks(wd: Workdir, splits: Sequence[str]) -> list[Task]:
+    _require_paths([wd.tasks_file(split) for split in splits], "Aufgabenlisten", "liniennetz select")
+    return [task for split in splits for task in wd.tasks(split)]
+
+
+def _fetch_commits(tasks: list[Task], cache: Path) -> None:
+    """Clones missing mirrors and fetches missing commits one after another, before checkouts in parallel."""
+    for repo, commit in sorted({(task.repo, task.base_commit) for task in tasks}):
+        commit_time(github_url(repo), commit, cache)
+
+
+def _commit_times(tasks: list[Task], cache: Path) -> dict[str, int]:
+    times = {(repo, commit): commit_time(github_url(repo), commit, cache)
+             for repo, commit in sorted({(task.repo, task.base_commit) for task in tasks})}
+    return {task.instance_id: times[task.repo, task.base_commit] for task in tasks}
+
+
+def _each(fn: Callable[..., Any], calls: list[tuple], jobs: int, label: str) -> None:
+    """fn(*args) for each args of calls, in a pool of jobs processes if jobs > 1; progress goes to stderr."""
+    if jobs <= 1 or len(calls) <= 1:
+        for done, call in enumerate(calls, start=1):
+            fn(*call)
+            _progress(label, done, len(calls))
+        return
+    pool = ProcessPoolExecutor(max_workers=jobs)
+    try:
+        futures = [pool.submit(fn, *call) for call in calls]
+        for done, future in enumerate(as_completed(futures), start=1):
+            future.result()
+            _progress(label, done, len(futures))
+    finally:
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+def _progress(label: str, done: int, total: int) -> None:
+    if done == total or done % max(1, total // 20) == 0:
+        print(f"{label}: {done}/{total}", file=sys.stderr, flush=True)
+
+
+def _graph_stats(wd: Workdir, tasks: list[Task]) -> list[dict]:
+    """The last build stats of each task that has some."""
+    records = read_jsonl(wd.graph_stats_file) if wd.graph_stats_file.exists() else []
+    last = {record["instance_id"]: record for record in records}
+    return [last[task.instance_id] for task in tasks if task.instance_id in last]
+
+
+def _g0(records: dict[str, list[dict]], hard: dict[str, bool], primary: str) -> tuple[G0Result | None, str]:
+    """G0 on the tasks that K1, K3 and K4 all ran (with primary hard: only the hard ones), and its basis.
+
+    None without a hard task among them.
+    """
+    hits = {c: {record["instance_id"]: record["acc5"] for record in records.get(c, ())} for c in ("K1", "K3", "K4")}
+    common = sorted(hits["K1"].keys() & hits["K3"].keys() & hits["K4"].keys())
+    hard_only = primary == "hard"
+    if hard_only:
+        common = [iid for iid in common if hard[iid]]
+    basis = f"{len(common)} gemeinsame Aufgaben von K1, K3 und K4" + (", nur schwere Fälle" if hard_only else "")
+    mask = [hard[iid] for iid in common]  # all True with primary hard: G0 decides on the hard cases alone
+    if not any(mask):
+        return None, basis
+    k4, k1, k3 = ([hits[c][iid] for iid in common] for c in ("K4", "K1", "K3"))
+    return g0_decision(k4, k1, k3, mask), basis
+
+
+def _report_meta(wd: Workdir, splits: list[str], frozen: dict[str, str], records: dict[str, list[dict]],
+                 basis: str) -> dict[str, str]:
+    """Metadata of the report: the preregistration (without one, the current commit and prompt hash), the split
+    hashes, the G0 basis and the sources of the K1 maps."""
+    meta = dict(frozen) or {"git_commit": _current_commit(), "prompt_sha256": prompt_hash()}
+    for split in splits:
+        meta.setdefault(f"{split}_sha256", sha256_file(wd.tasks_file(split)))
+    meta |= {"splits": "+".join(splits), "g0_basis": basis}
+    k1_maps = [wd.map_file("K1", record["instance_id"]) for record in records.get("K1", ())]
+    if sources := Counter(read_json(path).get("source", "?") for path in k1_maps if path.exists()):
+        meta["k1_source"] = ", ".join(f"{source} {n}" for source, n in sorted(sources.items()))
+    return meta
+
+
+def _current_commit() -> str:
+    result = subprocess.run(["git", "rev-parse", "HEAD"], capture_output=True, text=True)
+    return result.stdout.strip() if result.returncode == 0 else "unbekannt"
+
+
+def _percent(part: int, whole: int, sign: bool = True) -> str:
+    if not whole:
+        return "–"
+    return f"{100 * part / whole:.1f}" + (" %" if sign else "")
+
+
+def _head(text: str, lines: int) -> str:
+    """The first lines of text, indented, and how many more there are."""
+    rows = text.splitlines()
+    shown = rows[:lines] + ([f"… ({len(rows) - lines} weitere Zeilen)"] if len(rows) > lines else [])
+    return "\n".join(f"  {row}" for row in shown)
+
+
+def _table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    align = ["---", *["---:"] * (len(header) - 1)]
+    return "\n".join("| " + " | ".join(cells) + " |" for cells in [header, align, *rows])
