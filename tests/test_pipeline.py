@@ -475,16 +475,36 @@ def test_run_on_the_test_split_needs_a_preregistration(tmp_path, capsys):
     assert main(["--work", str(wd.root), "run", "--split", "test", "--condition", "K1"]) == 1
     assert "Vorregistrierung" in capsys.readouterr().err
 
-def test_run_ends_with_exit_code_2_while_the_engine_is_not_loaded(tmp_path, server, capsys):
+def counter_down(stub):
+    """The stub's token counter (/tokenize) answers 503 while /health and the chat still work."""
+    serve = stub._post
+    stub._post = lambda path, body: (503, {"error": "Loading model"}) if path == "/tokenize" else serve(path, body)
+
+@pytest.mark.parametrize("outage, cause", [
+    ("unreachable", "GET http://127.0.0.1:"),
+    ("not loaded", "Engine nicht geladen: `curl -X POST http://127.0.0.1:"),
+    ("counter 503", "Server nicht bereit (HTTP 503) beim Zählen der Tokens"),  # Ruling 27
+])
+def test_every_server_outage_exits_2_with_the_marker_line(tmp_path, server, capsys, outage, cause):
+    # The outage ends the run with exit code 2 before any task starts. rig/night.sh reloads the engine only after
+    # exit code 2 with a line that starts "Serverausfall:" (Task 15); the mid-task outages are in test_cli_mock.py.
     wd = workdir_with_tasks(tmp_path / "work")
     g = build_graph(FIX)
     write_json(wd.graph_file("dev-1"), g.to_json())  # K0 needs no maps
     write_json(wd.labels_file("dev-1"), label_task("dev-1", "o/shop", ISSUE, FIXES, g).to_json())
-    stub = server(health=(200, {"loaded": False}))
-    assert main(["--work", str(wd.root), "--server", stub.url, "run", "--split", "dev", "--condition", "K0"]) == 2
-    assert capsys.readouterr().err == (f"{cli.SERVER_DOWN}\nEngine nicht geladen: `curl -X POST {stub.url}/load`\n")
-    argv = ["--work", str(wd.root), "--server", closed_port_url(), "run", "--split", "dev", "--condition", "K0"]
-    assert main(argv) == 2
+    stub = server(health=(200, {"loaded": outage != "not loaded"}))
+    if outage == "counter 503":
+        counter_down(stub)
+    url = closed_port_url() if outage == "unreachable" else stub.url
+    assert main(["--work", str(wd.root), "--server", url, "run", "--split", "dev", "--condition", "K0"]) == 2
+    marker, cause_line = capsys.readouterr().err.splitlines()
+    assert marker == cli.SERVER_DOWN and marker.startswith("Serverausfall: ") and cause in cause_line
+
+def test_a_usage_error_exits_2_without_the_marker_line(capsys):
+    with pytest.raises(SystemExit) as exc:  # argparse exits with 2 as well, so night.sh must not take it for an outage
+        main(["run", "--split", "nirgends", "--condition", "K0"])
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and "invalid choice" in err and "Serverausfall" not in err
 
 HALF_RESOLVED = (
     "class Runner:\n"

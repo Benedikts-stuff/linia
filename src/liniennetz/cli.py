@@ -3,7 +3,8 @@
 Each command reads and writes the work directory (--work, see pipeline.Workdir) and may be started again: finished
 results are kept unless --force. A finished run log counts only if its run used the current prompt, and on test and
 the reserves a finished run is never repeated (see cmd_run). Exit codes: 0 done, 1 refused (the message says why), 2
-server not reachable (a new start resumes).
+server outage (a new start resumes). Every server outage first prints the line SERVER_DOWN, which starts with
+"Serverausfall:"; rig/night.sh retries only on exit code 2 with that line, since argparse exits with 2 on a usage error.
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ from liniennetz.pipeline import (MAP_KINDS, PAST_MAP, Meter, Workdir, agreement,
                                  read_preregistration, round_robin, run_condition, server_props, sha256_file,
                                  sha256_path, stale_logs, task_fixes, write_json, write_jsonl)
 
-SERVER_DOWN = "Server nicht erreichbar, Lauf abgebrochen; ein neuer Start setzt fort."
+SERVER_DOWN = "Serverausfall: Lauf abgebrochen; ein neuer Start setzt fort."  # marker line for rig/night.sh
 _SPLITS = ("dev", "test", "reserve_a", "reserve_b")
 _FROZEN_SPLITS = ("test", "reserve_a", "reserve_b")  # run only after the freeze
 _MAPPED_SPLITS = ("dev", "test", "reserve_a")
