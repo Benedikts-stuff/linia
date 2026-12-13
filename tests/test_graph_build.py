@@ -1,0 +1,314 @@
+import pytest
+from liniennetz.graph.build import build_graph
+from tests.helpers import FIX
+
+import jedi
+from liniennetz.config import AMBIGUOUS_MAX_CANDIDATES
+from liniennetz.graph.build import CallSite, extract_calls, index_functions, module_imports
+from liniennetz.graph.resolve import JediResolver, NameResolver, jedi_precision
+
+EXPECTED = [
+    ("shop/api.py::create_order", "shop/service.py::OrderService.place"),
+    ("shop/billing.py::build_lines", "shop/pricing.py::compute_total"),
+    ("shop/billing.py::render_pdf", "shop/billing.py::build_lines"),
+    ("shop/pricing.py::compute_total", "shop/pricing.py::apply_discount"),
+    ("shop/service.py::OrderService.place", "shop/pricing.py::compute_total"),
+    ("shop/service.py::OrderService.place", "shop/repo.py::save_order"),
+    ("tests/test_api.py::test_create_order", "shop/api.py::create_order"),
+]
+
+def edges(g):
+    return sorted((a, b) for a, bs in g.edges.items() for b in bs)
+
+@pytest.mark.parametrize("resolver", ["name", "jedi"])
+def test_build_graph_edges(resolver):
+    assert edges(build_graph(FIX, resolver=resolver)) == EXPECTED
+
+def test_ambiguous_names_link_nothing(tmp_path):
+    pkg = tmp_path / "p"
+    pkg.mkdir()
+    classes = "".join(f"class C{i}:\n    def run(self):\n        pass\n\n" for i in range(6))
+    (pkg / "many.py").write_text(classes + "def main(x):\n    x.run()\n")
+    assert build_graph(tmp_path).callees("p/many.py::main") == set()
+
+def test_build_is_deterministic():
+    assert build_graph(FIX).to_json() == build_graph(FIX).to_json()
+
+# Beyond the plan's tests: call-site fields, the resolver rules one by one, the ambiguity limit
+# (Review Focus 5), relative imports and the src layout (controller ruling), Jedi details,
+# jedi_precision.
+
+def write(root, files):
+    for rel, content in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+CALLS = '''\
+import os
+
+class Box:
+    def size(self):
+        return self.measure(os.getcwd())
+
+    @property
+    def area(self):
+        return width()
+
+    @area.setter
+    def area(self, value):
+        store(value)
+
+@register(make())
+def outer(cb=default()):
+    def inner():
+        return helper()
+    label = "äöü"; first = label.strip()
+    second = (cb
+        .run())
+    return inner(), [x() for x in cb], (lambda: late())()
+
+def quiet():
+    return 1
+'''
+
+def test_extract_calls_reads_names_receivers_and_character_columns(tmp_path):
+    write(tmp_path, {"m.py": CALLS})
+    nodes, _ = index_functions(tmp_path)
+    # Decorators and default values run outside the body; the property setter shares the getter's node;
+    # a lambda called directly has no name; columns count characters, not UTF-8 bytes ("äöü").
+    assert extract_calls(tmp_path, nodes) == {
+        "m.py::Box.size": [CallSite("measure", 5, 20, "self"), CallSite("getcwd", 5, 31, "os")],
+        "m.py::Box.area": [CallSite("width", 9, 15, None), CallSite("store", 13, 8, None)],
+        "m.py::outer": [
+            CallSite("helper", 18, 15, None), CallSite("strip", 19, 33, "label"),
+            CallSite("run", 21, 9, "cb"), CallSite("inner", 22, 11, None),
+            CallSite("x", 22, 21, None), CallSite("late", 22, 48, None),
+        ],
+        "m.py::quiet": [],
+    }
+    only_size = {"m.py::Box.size": nodes["m.py::Box.size"]}
+    assert list(extract_calls(tmp_path, only_size)) == ["m.py::Box.size"]
+
+def test_a_utf8_bom_does_not_shift_call_columns(tmp_path):
+    write(tmp_path, {"bom.py": "\ufeffdef f(): return g()\n\ndef g():\n    pass\n"})
+    nodes, _ = index_functions(tmp_path)
+    assert extract_calls(tmp_path, nodes)["bom.py::f"] == [CallSite("g", 1, 16, None)]
+    assert edges(build_graph(tmp_path, resolver="jedi")) == [("bom.py::f", "bom.py::g")]
+
+RULES = {
+    "pkg/a.py": (
+        "from pkg import b\n"
+        "\n"
+        "class A:\n"
+        "    def run(self):\n"
+        "        self.step()\n"   # own class, although a.py and b.py define step too
+        "        self.save()\n"   # A has no save: the imported b.py wins over c.py
+        "        fixture()\n"     # only tests call test functions
+        "        unique()\n"      # neither in a.py nor imported: all candidates
+        "        helper()\n"      # a.py wins over the imported b.py
+        "\n"
+        "    def step(self):\n"
+        "        pass\n"
+        "\n"
+        "def step():\n"
+        "    pass\n"
+        "\n"
+        "def helper():\n"
+        "    pass\n"
+    ),
+    "pkg/b.py": (
+        "class B:\n"
+        "    def step(self):\n"
+        "        pass\n"
+        "\n"
+        "    def save(self):\n"
+        "        pass\n"
+        "\n"
+        "def helper():\n"
+        "    pass\n"
+    ),
+    "pkg/c.py": "def save():\n    pass\n\ndef unique():\n    pass\n",
+    "tests/conftest.py": "def fixture():\n    pass\n",
+    "tests/test_a.py": "def test_run():\n    fixture()\n    unique()\n",
+}
+
+def test_name_resolver_rules(tmp_path):
+    write(tmp_path, RULES)
+    assert edges(build_graph(tmp_path)) == [
+        ("pkg/a.py::A.run", "pkg/a.py::A.step"),
+        ("pkg/a.py::A.run", "pkg/a.py::helper"),
+        ("pkg/a.py::A.run", "pkg/b.py::B.save"),
+        ("pkg/a.py::A.run", "pkg/c.py::unique"),
+        ("tests/test_a.py::test_run", "pkg/c.py::unique"),
+        ("tests/test_a.py::test_run", "tests/conftest.py::fixture"),
+    ]
+
+def classes_with_run(names):
+    return "".join(f"class {name}:\n    def run(self):\n        pass\n\n" for name in names)
+
+def test_name_resolver_ignores_node_order(tmp_path):
+    write(tmp_path, RULES | {"pkg/d.py": classes_with_run(["A", "B"]) + "def main(x):\n    x.run()\n"})
+    nodes, _ = index_functions(tmp_path)
+    imports = {path: module_imports(tmp_path, path) for path in {n.path for n in nodes.values()}}
+    calls = extract_calls(tmp_path, nodes)
+    forward = NameResolver(nodes, imports)
+    backward = NameResolver(dict(reversed(nodes.items())), imports)
+    for caller, sites in calls.items():
+        for site in sites:
+            assert forward.resolve(nodes[caller], site) == backward.resolve(nodes[caller], site)
+    assert forward.resolve(nodes["pkg/d.py::main"], calls["pkg/d.py::main"][0]) == {
+        "pkg/d.py::A.run", "pkg/d.py::B.run"}
+
+def test_ambiguity_limit_counts_the_candidates_left_after_narrowing(tmp_path):
+    limit = AMBIGUOUS_MAX_CANDIDATES
+    main = "def main(x):\n    x.run()\n"
+    write(tmp_path, {
+        "limit.py": classes_with_run(f"L{i}" for i in range(limit)) + main,
+        "two.py": classes_with_run(["A", "B"]) + main,
+        "none.py": main,
+        "other.py": classes_with_run(f"O{i}" for i in range(limit + 1)),
+    })
+    g = build_graph(tmp_path)
+    assert g.callees("limit.py::main") == {f"limit.py::L{i}.run" for i in range(limit)}
+    assert g.callees("two.py::main") == {"two.py::A.run", "two.py::B.run"}
+    assert g.callees("none.py::main") == set()
+
+SRC_LAYOUT = {
+    "src/app/__init__.py": "",
+    "src/app/core.py": "def helper():\n    pass\n",
+    "src/app/sub/__init__.py": "",
+    "src/app/sub/util.py": "def helper():\n    pass\n",
+    "src/app/sub/parent.py": "from ..core import helper\n\ndef a():\n    return helper()\n",
+    "src/app/sub/sibling.py": "from . import util\n\ndef b():\n    return util.helper()\n",
+    "tests/test_util.py": "from app.sub.util import helper\n\ndef test_c():\n    helper()\n",
+    "tests/test_core.py": "from app import core\n\ndef test_d():\n    core.helper()\n",
+}
+
+def test_module_imports_resolve_relative_imports_submodules_and_src_layout(tmp_path):
+    write(tmp_path, SRC_LAYOUT | {"src/app/sub/imports.py": (
+        "import os\n"
+        "import app.core\n"
+        "import app.sub.util as u\n"
+        "from app import missing, sub\n"
+        "from . import util\n"
+        "from .. import core\n"
+        "from ..core import helper\n"
+        "from .nothing import x\n"
+        "from ... import beyond\n"
+        "from ..... import too_far\n"
+        "\n"
+        "def later():\n"
+        "    from .util import helper\n"
+    )})
+    assert module_imports(tmp_path, "src/app/sub/parent.py") == {"src/app/core.py"}
+    assert module_imports(tmp_path, "src/app/sub/sibling.py") == {
+        "src/app/sub/__init__.py", "src/app/sub/util.py"}
+    assert module_imports(tmp_path, "tests/test_util.py") == {"src/app/sub/util.py"}
+    assert module_imports(tmp_path, "tests/test_core.py") == {"src/app/__init__.py", "src/app/core.py"}
+    assert module_imports(tmp_path, "src/app/sub/imports.py") == {
+        "src/app/__init__.py", "src/app/core.py", "src/app/sub/__init__.py", "src/app/sub/util.py"}
+
+@pytest.mark.parametrize("resolver", ["name", "jedi"])
+def test_relative_imports_and_src_layout_pick_the_imported_helper(tmp_path, resolver):
+    write(tmp_path, SRC_LAYOUT)
+    assert edges(build_graph(tmp_path, resolver=resolver)) == [
+        ("src/app/sub/parent.py::a", "src/app/core.py::helper"),
+        ("src/app/sub/sibling.py::b", "src/app/sub/util.py::helper"),
+        ("tests/test_core.py::test_d", "src/app/core.py::helper"),
+        ("tests/test_util.py::test_c", "src/app/sub/util.py::helper"),
+    ]
+
+JEDI_ONLY = {
+    "lib/__init__.py": "",
+    "lib/core.py": "def target():\n    pass\n",
+    "lib/use.py": (
+        "from lib.core import target as alias\n"
+        "\n"
+        "def apply(func, value):\n"
+        "    return func(value)\n"
+        "\n"
+        "def twice(value):\n"
+        "    double = lambda v: v * 2\n"
+        "    return double(value)\n"
+        "\n"
+        "def local_import():\n"
+        "    from missing_module import thing\n"
+        "    return thing()\n"
+        "\n"
+        "def outer():\n"
+        "    def inner():\n"
+        "        return 1\n"
+        "    return inner()\n"
+        "\n"
+        "def aliased():\n"
+        "    return alias()\n"
+    ),
+}
+
+def test_jedi_links_only_function_definitions(tmp_path):
+    write(tmp_path, JEDI_ONLY)
+    assert edges(build_graph(tmp_path)) == []
+    # Parameters and local variables are no edges; a nested function belongs to its enclosing node.
+    assert edges(build_graph(tmp_path, resolver="jedi")) == [
+        ("lib/use.py::aliased", "lib/core.py::target"),
+        ("lib/use.py::outer", "lib/use.py::outer"),
+    ]
+
+def test_a_called_property_links_its_getter_in_both_resolvers(tmp_path):
+    write(tmp_path, {"m.py": "class Box:\n    @property\n    def size(self):\n        return len\n\n"
+                             "def f():\n    return Box().size('ab')\n"})
+    expected = [("m.py::f", "m.py::Box.size")]
+    assert edges(build_graph(tmp_path)) == edges(build_graph(tmp_path, resolver="jedi")) == expected
+
+def test_jedi_reuses_one_script_per_file(monkeypatch):
+    created = []
+    script = jedi.Script
+    def counting_script(*args, **kwargs):
+        created.append(kwargs["path"])
+        return script(*args, **kwargs)
+    monkeypatch.setattr(jedi, "Script", counting_script)
+    assert edges(build_graph(FIX, resolver="jedi")) == EXPECTED
+    assert sorted(p.relative_to(FIX.resolve()).as_posix() for p in created) == [
+        "shop/api.py", "shop/billing.py", "shop/pricing.py", "shop/service.py", "tests/test_api.py"]
+
+def test_jedi_resolver_ignores_definitions_outside_the_repo(tmp_path):
+    write(tmp_path, {"m.py": "import os\n\ndef join(*parts):\n    return os.path.join(*parts)\n"})
+    nodes, _ = index_functions(tmp_path)
+    caller = nodes["m.py::join"]
+    [site] = extract_calls(tmp_path, nodes)[caller.id]
+    assert site == CallSite("join", 4, 19, None)
+    assert NameResolver(nodes, {}).resolve(caller, site) == {"m.py::join"}
+    assert JediResolver(tmp_path, nodes).resolve(caller, site) == set()
+
+def test_unknown_resolver_is_rejected():
+    with pytest.raises(ValueError, match="Resolver"):
+        build_graph(FIX, resolver="magic")
+
+def test_jedi_precision_on_the_fixture():
+    assert jedi_precision(FIX, build_graph(FIX)) == 1.0
+
+def test_jedi_precision_counts_name_edges_that_jedi_confirms(tmp_path):
+    write(tmp_path, {"m.py": classes_with_run(["A", "B"]) + "def main():\n    A().run()\n"})
+    g = build_graph(tmp_path)
+    assert edges(g) == [("m.py::main", "m.py::A.run"), ("m.py::main", "m.py::B.run")]
+    assert jedi_precision(tmp_path, g) == 0.5
+    singles = [jedi_precision(tmp_path, g, sample=1, seed=seed) for seed in range(8)]
+    assert set(singles) == {0.0, 1.0}
+    assert singles == [jedi_precision(tmp_path, g, sample=1, seed=seed) for seed in range(8)]
+
+def test_jedi_precision_checks_only_the_call_sites_behind_the_edge(tmp_path):
+    write(tmp_path, {
+        "lib/__init__.py": "",
+        "lib/core.py": "def target():\n    pass\n",
+        "lib/use.py": "from lib.core import target as alias\n\ndef main(x):\n    x.target()\n    alias()\n",
+    })
+    g = build_graph(tmp_path)
+    assert edges(g) == [("lib/use.py::main", "lib/core.py::target")]  # drawn from x.target() only
+    assert edges(build_graph(tmp_path, resolver="jedi")) == edges(g)  # found through alias() only
+    assert jedi_precision(tmp_path, g) == 0.0
+
+def test_jedi_precision_needs_edges(tmp_path):
+    write(tmp_path, {"m.py": "def f():\n    pass\n"})
+    with pytest.raises(ValueError, match="Kanten"):
+        jedi_precision(tmp_path, build_graph(tmp_path))

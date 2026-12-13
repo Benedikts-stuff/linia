@@ -1,17 +1,93 @@
-"""Function index of a repo, read with Python's ast."""
+"""Function index, call sites and imports of a repo, read with Python's ast, and its Straßennetz."""
 
 from __future__ import annotations
 
 import ast
 import os
 from collections.abc import Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
-from liniennetz.graph.model import FunctionNode, node_id
+from liniennetz.graph.model import CodeGraph, FunctionNode, node_id
+from liniennetz.graph.resolve import JediResolver, NameResolver
 
 _SKIP_DIRS = frozenset({"venv", "env", "build", "dist", "node_modules", "site-packages", "__pycache__"})
 _TEST_DIRS = frozenset({"tests", "test"})
+_SOURCE_ROOTS = ("", "src/")  # absolute imports: the repo root and a src layout
 _FunctionDef = ast.FunctionDef | ast.AsyncFunctionDef
+
+
+@dataclass(frozen=True)
+class CallSite:
+    """Call in a function body. line is 1-based, col the 0-based character column of the called name.
+
+    For obj.name(...) the position is that of name, and receiver is obj if obj is a plain name.
+    """
+
+    name: str
+    line: int
+    col: int
+    receiver: str | None
+
+
+def build_graph(repo_root: Path, resolver: str = "name") -> CodeGraph:
+    """Straßennetz of the repo: all function nodes and the call edges that resolver finds.
+
+    resolver is "name" (NameResolver) or "jedi" (JediResolver: more precise, much slower).
+    """
+    if resolver not in ("name", "jedi"):
+        raise ValueError(f"Unbekannter Resolver {resolver!r}; erlaubt sind 'name' und 'jedi'.")
+    nodes, skipped = index_functions(repo_root)
+    if resolver == "name":
+        paths = sorted({node.path for node in nodes.values()})
+        resolve = NameResolver(nodes, {path: module_imports(repo_root, path) for path in paths}).resolve
+    else:
+        resolve = JediResolver(repo_root, nodes).resolve
+    edges: dict[str, set[str]] = {}
+    for caller, sites in extract_calls(repo_root, nodes).items():
+        if callees := {callee for site in sites for callee in resolve(nodes[caller], site)}:
+            edges[caller] = callees
+    return CodeGraph(nodes, edges, skipped)
+
+
+def extract_calls(repo_root: Path, nodes: dict[str, FunctionNode]) -> dict[str, list[CallSite]]:
+    """Call sites in the body of each node, in source order, calls in nested functions included.
+
+    Decorators and default values are not part of the body. Raises like index_source if a file
+    does not parse.
+    """
+    calls: dict[str, list[CallSite]] = {}
+    for path in sorted({node.path for node in nodes.values()}):
+        source = _read(repo_root, path)
+        lines = source.split("\n")
+        for qualname, fn in _definitions(_parse(path, source)):
+            if (nid := node_id(path, qualname)) in nodes:
+                calls.setdefault(nid, []).extend(_call_sites(fn, lines))
+    return {nid: sorted(sites, key=lambda site: (site.line, site.col)) for nid, sites in calls.items()}
+
+
+def module_imports(repo_root: Path, path: str) -> set[str]:
+    """Repo files of the modules that the file path imports, anywhere in the file.
+
+    import x.y and from x.y import z give x/y.py or x/y/__init__.py, from x import y also the
+    submodule x/y. Relative imports count from the package of path; absolute imports are also
+    looked up below src/.
+    """
+    package = path.split("/")[:-1]
+    absolute_roots = tuple(root for root in _SOURCE_ROOTS if (repo_root / root).is_dir())
+    found: set[str] = set()
+    for node in ast.walk(_parse(path, _read(repo_root, path))):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found |= _module_files(repo_root, alias.name.split("."), absolute_roots)
+        elif isinstance(node, ast.ImportFrom) and (base := _import_base(package, node)) is not None:
+            roots = absolute_roots if node.level == 0 else ("",)
+            found |= _module_files(repo_root, base, roots)
+            package_roots = tuple(root for root in roots if (repo_root / root / "/".join(base)).is_dir())
+            for alias in node.names:
+                if alias.name != "*":
+                    found |= _module_files(repo_root, [*base, alias.name], package_roots)
+    return found
 
 
 def is_test_path(path: str) -> bool:
@@ -73,6 +149,54 @@ def _definitions(node: ast.AST, prefix: str = "") -> Iterator[tuple[str, _Functi
             yield from _definitions(child, f"{prefix}{child.name}.")
         elif isinstance(child, (ast.stmt, ast.excepthandler, ast.match_case)):
             yield from _definitions(child, prefix)
+
+
+def _read(repo_root: Path, path: str) -> str:
+    """Text of a repo file without a UTF-8 BOM, which _parse strips too, so columns match the ast."""
+    return (repo_root / path).read_text(encoding="utf-8").removeprefix("\ufeff")
+
+
+def _call_sites(fn: _FunctionDef, lines: list[str]) -> Iterator[CallSite]:
+    for statement in fn.body:
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Call) and (site := _call_site(node.func, lines)) is not None:
+                yield site
+
+
+def _call_site(func: ast.expr, lines: list[str]) -> CallSite | None:
+    """Site of a call of a plain name or an attribute; other callees such as f()() have no name."""
+    if isinstance(func, ast.Name):
+        return CallSite(func.id, func.lineno, _char_col(lines[func.lineno - 1], func.col_offset), None)
+    if isinstance(func, ast.Attribute):
+        line = func.end_lineno
+        col = _char_col(lines[line - 1], func.end_col_offset) - len(func.attr)
+        receiver = func.value.id if isinstance(func.value, ast.Name) else None
+        return CallSite(func.attr, line, col, receiver)
+    return None
+
+
+def _char_col(text: str, byte_col: int) -> int:
+    """ast counts columns in UTF-8 bytes, Jedi in characters."""
+    return byte_col if text.isascii() else len(text.encode("utf-8")[:byte_col].decode("utf-8"))
+
+
+def _import_base(package: list[str], node: ast.ImportFrom) -> list[str] | None:
+    """Module path parts of a from-import; None if a relative import climbs above the repo root."""
+    module = node.module.split(".") if node.module else []
+    if node.level == 0:
+        return module
+    up = node.level - 1
+    if up > len(package):
+        return None
+    return package[: len(package) - up] + module
+
+
+def _module_files(repo_root: Path, parts: list[str], roots: tuple[str, ...]) -> set[str]:
+    if not parts:
+        return set()
+    stem = "/".join(parts)
+    candidates = (f"{root}{stem}{suffix}" for root in roots for suffix in (".py", "/__init__.py"))
+    return {candidate for candidate in candidates if (repo_root / candidate).is_file()}
 
 
 def _python_files(repo_root: Path) -> list[str]:
