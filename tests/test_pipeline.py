@@ -728,6 +728,32 @@ def test_run_on_test_refuses_the_logs_of_an_earlier_freeze(frozen, capsys):
     runs.rename(runs.with_name("test-alt"))  # as the message says: all runs start over
     assert main(argv) == 0 and frozen["stub"].chats == 2
 
+@pytest.mark.parametrize("committed", [False, True])
+def test_a_repo_change_after_the_freeze_is_undone_and_the_finished_runs_stay(frozen, capsys, committed):
+    # Runbook sections 8 and 12: after the freeze nothing in the repo may change, docs/ included. run refuses such a
+    # change, committed or not. Undone as the runbook says (reset --soft to the preregistration's commit, stash -u),
+    # run goes on with the finished runs; a new freeze would start them all over.
+    repo, wd = frozen["repo"], frozen["wd"]
+    identity = ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false"]
+    git(repo, "add", "-f", str(wd.preregistration_file))  # committed as in the runbook; work/ is ignored here
+    git(repo, *identity, "commit", "-qm", "Vorregistrierung Phase 0")
+    argv = ["--work", "work", "--server", frozen["stub"].url, "run", "--split", "test", "--condition", "K0"]
+    assert main(argv) == 0 and frozen["stub"].chats == 1
+    memo = repo / "docs" / "g0-memo.md"
+    memo.parent.mkdir()
+    memo.write_text("Notiz")
+    if committed:
+        commit_all(repo, "Memo")
+    capsys.readouterr()
+    assert main(argv) == 1
+    assert ("seit dem eingefrorenen Commit" if committed else "Uncommittete Änderungen") in capsys.readouterr().err
+    git(repo, "reset", "-q", "--soft", git(repo, "log", "-n", "1", "--format=%H", "--", str(wd.preregistration_file)))
+    git(repo, *identity, "stash", "push", "-q", "-u")
+    assert git(repo, "status", "--short") == "" and not memo.exists()
+    assert main(argv) == 0 and frozen["stub"].chats == 1  # the finished run counts, nothing runs again
+    git(repo, "stash", "pop", "-q")  # after section 10
+    assert memo.read_text() == "Notiz"
+
 def stamp(wd, *splits):
     """Marks the logs of splits as made under the current preregistration, as run does."""
     for split in splits:

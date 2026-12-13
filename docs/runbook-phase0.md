@@ -34,6 +34,11 @@ und schreibt etwa 100–200. Das ergibt ungefähr 1–2 s pro Schritt und 15–4
 die Zahlen aus dem Dev-Pilot (Abschnitt 6). Ohne Prompt-Lookup (Abschnitt 2) kann Decode etwas langsamer
 sein als in `QWEN4.md`.
 
+**Memo-Notizen außerhalb des Repos.** Alles, was dieses Runbook in die Memo-Notizen schickt, kommt bis zum Ende
+von Abschnitt 10 in `~/liniennetz-rig/memo-notizen.md`, nicht ins Repo. Ab dem Freeze (Abschnitt 8) verweigert
+`run` den Start, sobald sich im Repo etwas ändert, auch unter `docs/`. `docs/g0-memo.md` entsteht erst in
+Abschnitt 11, aus diesen Notizen.
+
 ## 1. Vorbereitung (einmalig)
 
 1. Repo auf die RIG holen, dann:
@@ -193,7 +198,7 @@ Erwartet: jede Zeile `[OK  ]` und am Ende `BEREIT`. Die Prüfung wartet bis zu 3
 
 `[FAIL]` heißt: nicht messen, sondern Abschnitt 12 lesen. `[WARN]` heißt: Eine erwartete Startzeile fehlt.
 Die Prüfungen beruhen auf dem Strata-Quellcode, nicht auf einem Lauf. Lies dann die Zeile im Log nach.
-Wenn alles andere stimmt, die Abweichung im Memo notieren und ohne `--strict` weitermachen.
+Wenn alles andere stimmt, die Abweichung in den Memo-Notizen festhalten und ohne `--strict` weitermachen.
 
 Gezielt neu laden, ohne `server.py` zu beenden:
 
@@ -217,7 +222,7 @@ Erwartet: `Gültige Werkzeugaufrufe (native): 19 von 20` oder mehr, dazu `Tokens
   ```bash
   grep -c "repaired" ~/liniennetz-rig/logs/server-*.log
   ```
-  Bei mehr als 0 die Zahl ins Memo schreiben. Die Reparatur wirkt in allen Bedingungen gleich und
+  Bei mehr als 0 die Zahl in die Memo-Notizen schreiben. Die Reparatur wirkt in allen Bedingungen gleich und
   verfälscht den Vergleich nicht.
 - **Weniger als 19 gültig.** Die CLI meldet `Weniger als 19 gültig: …`. Zuerst `family` und Template prüfen
   (Abschnitt 2). Dann `uv run liniennetz --tool-protocol text probe-tools`. Dieses Protokoll gilt dann für alle
@@ -247,7 +252,7 @@ Erwartet:
   `Jedi-Präzision im Mittel` (sie zeigt nur den Wert des Plans):
   - `Namensgraph behalten: Jedi bestätigt … ≥ 0.80.` Weiter.
   - `Namensgraph behalten: Präzision unter aufgelösten Stellen … ≥ 0.80 (Jedi bestätigt …); beide Werte ins Memo.`
-    Weiter, beide Werte ins Memo.
+    Weiter, beide Werte in die Memo-Notizen.
   - Ein Urteil, das mit `zuerst an einem Checkout zeitlich messen, dann entscheiden.` endet: Den Jedi-Bau für einen
     Checkout dieses Repos messen:
     ```bash
@@ -265,8 +270,8 @@ Erwartet:
     Passt diese Zeit mal der Zahl der Checkouts (Abschnitt 1), geteilt durch die Prozesse von `--jobs`, in die
     verfügbare Zeit, dann alle Straßennetze mit Jedi neu bauen:
     `uv run liniennetz graphs --resolver jedi`. Die CLI sagt danach, dass `labels --force` und
-    `maps --kind … --force` folgen müssen. Sonst den Namensgraphen behalten und beide Werte ins Memo. Nach einem
-    Jedi-Neubau `rm -rf cache/jedi`.
+    `maps --kind … --force` folgen müssen. Sonst den Namensgraphen behalten und beide Werte in die Memo-Notizen.
+    Nach einem Jedi-Neubau `rm -rf cache/jedi`.
 - `labels`: die Tabelle `Anteil schwerer Fälle je Repo`.
 - `labels --sample 20`: Bei mindestens 18 von 20 Dev-Aufgaben stimmen `Einstiege`, `Fix-Funktionen` und `Weg`
   beim Lesen von Issue und Patch. Fehler notieren; bei mehr als 2 Fehlern die Regeln in Task 5 oder 6 nachschärfen
@@ -322,7 +327,8 @@ Erwartet nach jedem `maps` (Ruling 28):
 - Die Tabelle `| Karte | Karten | ohne Stationen | Stationen (min) | Stationen (Mittel) | Tokens (max) |`:
   - `Tokens (max)` höchstens 3000;
   - `ohne Stationen` bei allen Arten 0. Eine Karte ohne Stationen ist fast K0 (bei K4 und K4s etwa, wenn keine
-    andere Aufgabe des Repos sie speisen kann); jede solche Karte vor dem Freeze klären und im Memo nennen;
+    andere Aufgabe des Repos sie speisen kann); jede solche Karte vor dem Freeze klären und in den Memo-Notizen
+    nennen;
   - die mittleren Stationszahlen von K1, K3 und K4 liegen höchstens 10 % auseinander, sonst die Ursache klären.
 - `K1-Quelle: aider …, pagerank …` (Ruling 32). Der Anteil von PageRank unter den **Testaufgaben** zählt; über 5 %
   vor dem Freeze untersuchen. Dieser Befehl zeigt Quelle und Aider-Version je Split:
@@ -360,8 +366,8 @@ Erwartet nach jedem `maps` (Ruling 28):
       print(f"{path.stem}: {len(pick['scores'])} von k = {k}{'' if len(pick['scores']) >= k else ' (zu wenige)'}")
   EOF
   ```
-  Jede Zeile mit `(zu wenige)` ins Memo; sind es mehrere, vor dem Freeze klären (Antworten im Build-Protokoll
-  `data/phase0/maps/K3/build.jsonl`, Schritt `selection`).
+  Jede Zeile mit `(zu wenige)` in die Memo-Notizen; sind es mehrere, vor dem Freeze klären (Antworten im
+  Build-Protokoll `data/phase0/maps/K3/build.jsonl`, Schritt `selection`).
 - `coverage`: eine Tabelle mit K1, K3, K4, K4s und K4-Vergangenheit, je mit dem Anteil der Aufgaben und dem Anteil
   der Fix-Funktionen (Ruling 34). Deckt K4 nicht mehr ab als K1, vor den Agentenläufen die Definition der
   Lösungswege prüfen.
@@ -385,8 +391,8 @@ K3 fasst jede Datei einmal pro Repo zusammen und braucht die meiste GPU-Zeit die
    - Erwartet: `[OK  ] kanarienvogel: gleich der Referenz`.
    - Weicht er ab, ist die Engine über Neustarts nicht bitgleich. Die Messung bleibt gültig, weil alle
      Bedingungen gepaart laufen, wird aber verrauschter.
-   - In dem Fall im Memo festhalten und die Nachtschleife mit `CANARY=` laufen lassen, also ohne Kanarienvogel.
-     Sonst hält sie nach jedem Neustart an.
+   - In dem Fall in den Memo-Notizen festhalten und die Nachtschleife mit `CANARY=` laufen lassen, also ohne
+     Kanarienvogel. Sonst hält sie nach jedem Neustart an.
 3. **Pilotlauf:**
    ```bash
    rig/night.sh --split dev --condition all
@@ -463,8 +469,8 @@ K3 fasst jede Datei einmal pro Repo zusammen und braucht die meiste GPU-Zeit die
 uv run liniennetz check-determinism --n 30
 ```
 
-Erwartet: `Übereinstimmung von K0 auf 30 Dev-Aufgaben: …` mindestens 0.90. Darunter den Wert im Memo festhalten;
-die Messung bleibt gültig, wird aber verrauschter. Qwen4 reagiert ungewöhnlich empfindlich auf numerische
+Erwartet: `Übereinstimmung von K0 auf 30 Dev-Aufgaben: …` mindestens 0.90. Darunter den Wert in den Memo-Notizen
+festhalten; die Messung bleibt gültig, wird aber verrauschter. Qwen4 reagiert ungewöhnlich empfindlich auf numerische
 Unterschiede (`QWEN4.md`). Mit `--suffix-draft 0` und festen Kosten sollte die Übereinstimmung hoch sein. Endet der
 Befehl mit einem Serverausfall (Exit-Code 2), nach dem Neuladen derselbe Befehl: Er setzt fort.
 
@@ -509,18 +515,37 @@ Befehl mit einem Serverausfall (Exit-Code 2), nach dem Neuladen derselbe Befehl:
      `server_version` und `server_model_path` aus `/props`, `reasoning_effort`, der Tokenzähler
      (`server …/v1/messages/count_tokens`), das Werkzeugprotokoll, `workers` und `swe_gym_revision`.
    - PLE-Tabelle: Deine Konfiguration nutzt Shard 2 von UD-IQ4_XS als `--ple-gguf`. Das Strata-README lädt für
-     GSQ-RCO eine eigene ngram-Datei. Eingefroren wird, was die Konfiguration nutzt; die Frage gehört ins Memo,
-     falls sie noch offen ist.
-4. Ab hier keine Änderung mehr an Code, Prompts, Listen, Strata, Konfiguration oder Startskript. `run` verweigert
-   auf `test` und den Reserven den Start (Exit-Code 1) in diesen Fällen:
-   - das Repo hat uncommittete Änderungen;
-   - Dateien außerhalb von `data/phase0/` haben sich seit dem eingefrorenen Commit geändert;
+     GSQ-RCO eine eigene ngram-Datei. Eingefroren wird, was die Konfiguration nutzt; die Frage gehört in die
+     Memo-Notizen, falls sie noch offen ist.
+4. Ab hier bis zum Ende von Abschnitt 10 ändert sich nichts mehr: keine Datei im Repo, auch nicht unter `docs/`
+   (also weder Code, Prompts, Konfiguration noch Startskript), keine Liste unter `data/phase0/` und nichts an Strata.
+   Notizen kommen in die Memo-Notizen außerhalb des Repos (Abschnitt 0); `docs/g0-memo.md` entsteht erst in
+   Abschnitt 11. `run` verweigert auf `test` und den Reserven den Start (Exit-Code 1) in diesen Fällen:
+   - das Repo hat uncommittete Änderungen, auch eine neue Datei (`Uncommittete Änderungen …: erst committen.`);
+   - Dateien außerhalb von `data/phase0/` haben sich seit dem eingefrorenen Commit geändert, auch durch einen
+     Commit (`… seit dem eingefrorenen Commit … geändert; neu einfrieren.`);
    - die Split-Datei hat einen anderen Hash;
    - eine Option widerspricht den eingefrorenen Werten (`--tool-protocol`, `--reasoning-effort`, `--workers`) oder
      der Tokenzähler einem anderen Endpunkt;
    - im Ordner liegen Protokolle eines früheren Freezes oder eines anderen Prompts, oder `--force` ist gesetzt.
 
+   In den ersten beiden Fällen weder committen noch neu einfrieren, auch wenn die Meldung das sagt: Ein neuer Freeze
+   verwirft alle fertigen Testläufe. Neu eingefroren wird nur nach einem Fehler im Harness (Abschnitt 9). Die
+   Änderung stattdessen beiseitelegen, bis Abschnitt 10 fertig ist:
+   ```bash
+   # Commits seit der Vorregistrierung zurücknehmen; ihr Inhalt bleibt als Änderung erhalten
+   git reset --soft "$(git log -n 1 --format=%H -- data/phase0/preregistration.md)"
+   git stash -u          # legt alle Änderungen beiseite, auch neue Dateien
+   git status --short    # muss leer sein
+   ```
+   Dann `rig/night.sh` mit denselben Optionen neu starten; die fertigen Läufe bleiben gültig. `git stash -u` lässt
+   die von Git ignorierten Ordner `data/phase0/` und `cache/` unberührt. In Abschnitt 11 holt `git stash pop` die
+   Änderung zurück.
+
 ## 9. Testläufe (Plan Step 11)
+
+Bis zum Ende von Abschnitt 10 ändert sich nichts im Repo, auch nicht unter `docs/` (Abschnitt 8, Punkt 4). Notizen
+kommen nur in `~/liniennetz-rig/memo-notizen.md`. Sonst verweigert `run` den Start, und `rig/night.sh` hält an.
 
 ```bash
 uv run liniennetz run --split test --condition all --limit 50
@@ -548,7 +573,7 @@ rig/night.sh --split test --condition all
 
 Alle Ausgaben stehen in `~/liniennetz-rig/logs/run-*.log`.
 
-Morgens prüfen; die betroffenen Aufgaben ins Memo schreiben, sonst nichts ansehen:
+Morgens prüfen; die betroffenen Aufgaben in die Memo-Notizen schreiben, nicht ins Repo, sonst nichts ansehen:
 
 ```bash
 LOGS="$HOME/strata-packs/strata-qwen4-liniennetz.log $HOME/liniennetz-rig/logs/server-*.log"
@@ -561,10 +586,11 @@ grep -h -A1 '^Serverausfall:' ~/liniennetz-rig/logs/run-*.log   # jeder Ausfall 
 
 Erwartet: Ergebnisse für 560 Aufgaben bei K1, K3 und K4, 150 bei K0 und 280 bei K4s.
 
-**Fehler im Harness.** Zeigt sich ein Fehler im Harness, wird er behoben und committet, dann neu eingefroren
-(Abschnitt 8 mit `freeze --force`, neue Vorregistrierung committen), und alle Testläufe starten von vorn. Die
-Änderung steht im Memo. `run` verweigert danach die alten Protokolle und nennt den Befehl, mit dem man ihren Ordner
-beiseitelegt; das gilt für `runs/test` und für jeden Reserve-Ordner, in dem schon Läufe liegen:
+**Fehler im Harness.** Nur dafür wird neu eingefroren. Zeigt sich ein Fehler im Harness, wird er behoben und
+committet, dann neu eingefroren (Abschnitt 8 mit `freeze --force`, neue Vorregistrierung committen), und alle
+Testläufe starten von vorn. Die Änderung kommt in die Memo-Notizen. `run` verweigert danach die alten Protokolle und
+nennt den Befehl, mit dem man ihren Ordner beiseitelegt; das gilt für `runs/test` und für jeden Reserve-Ordner, in
+dem schon Läufe liegen:
 
 ```bash
 mv data/phase0/runs/test data/phase0/runs/test-alt   # ebenso data/phase0/runs/reserve_a, falls vorhanden
@@ -577,7 +603,8 @@ uv run liniennetz report --split test
 ```
 
 Erwartet: Urteil `weiter`, `weiter-angepasst`, `grauzone` oder `stopp` (`- Urteil: **…**`) in
-`data/phase0/report.md`.
+`data/phase0/report.md`. Das Repo bleibt unverändert, bis das Urteil feststeht: Bei `grauzone` folgen noch
+Reserve-A-Läufe, und `run` verweigert sie nach jeder Änderung im Repo (Abschnitt 8, Punkt 4).
 
 Bei `grauzone`:
 
@@ -592,7 +619,9 @@ Dann wird einmal mit allen Daten entschieden. Lautet das Urteil wieder `grauzone
 
 ## 11. G0-Memo (Plan Step 13)
 
-`docs/g0-memo.md`, höchstens zwei Seiten:
+Erst jetzt, nach Abschnitt 10, `docs/g0-memo.md` anlegen, aus den Memo-Notizen
+(`~/liniennetz-rig/memo-notizen.md`). Wurde nach dem Freeze etwas beiseitegelegt (Abschnitt 8, Punkt 4), holt es
+`git stash pop` jetzt zurück. Das Memo hat höchstens zwei Seiten:
 - Ergebnistabelle aus `report.md`, Urteil mit Begründung.
 - Abdeckung (Abschnitt 5) und Auffälligkeiten aus Labels (Abschnitt 4) und Dev-Pilot (Abschnitt 6).
 - Determinismus (Abschnitt 7) und Kanarienvogel (Abschnitt 6).
@@ -625,7 +654,8 @@ git add docs/g0-memo.md && git commit -m "G0-Memo"
 | `[FAIL] kanarienvogel` nach einem Neustart | Engine nicht bitgleich über Neustarts, oder Build oder Konfiguration geändert | Startzeile und `/metrics` mit dem Freeze vergleichen; ist nichts geändert, Abschnitt 6, Punkt 2 |
 | 400 mit Engine-Meldung mitten im Lauf | Engine-Fehler kurz vor dem Ende des Prozesses | `run` erkennt den Neustart am Ende der Aufgabe (Engine-Zähler) und wiederholt sie |
 | `run` endet mit Exit-Code 2 ohne die Zeile `Serverausfall:` | Tippfehler in den Optionen (argparse nutzt auch Exit-Code 2) | Befehl prüfen; `rig/night.sh` hält in diesem Fall an |
-| `run` endet mit Exit-Code 1 | Verweigerung: fehlende Eingaben, Abweichung vom Freeze, alte Protokolle | Meldung lesen; sie nennt den nächsten Schritt |
+| `run` verweigert nach dem Freeze mit `Uncommittete Änderungen …` oder `… seit dem eingefrorenen Commit … geändert; neu einfrieren.` | Im Repo hat sich seit dem Freeze etwas geändert, etwa ein neues oder committetes `docs/g0-memo.md` | Nicht neu einfrieren und nicht committen: Ein neuer Freeze verwirft alle fertigen Testläufe. Die Änderung beiseitelegen (`git reset --soft …`, `git stash -u`; Abschnitt 8, Punkt 4), bis `git status --short` leer ist, dann `rig/night.sh` neu starten |
+| `run` endet mit Exit-Code 1 | Verweigerung: fehlende Eingaben, Abweichung vom Freeze, alte Protokolle | Meldung lesen; sie nennt den nächsten Schritt (bei einer Änderung im Repo nach dem Freeze gilt die Zeile darüber) |
 | `K1-Quelle` zeigt PageRank | aider fehlt, hat einen anderen Interpreter-Start oder scheitert am Checkout | Abschnitt 1, Punkt 3; Feld `error` in `data/phase0/maps/K1/build.jsonl` |
 
 ## 13. Ausweichweg llama.cpp
