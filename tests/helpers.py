@@ -15,3 +15,12 @@ SCORES = {
     "tests/test_api.py::test_create_order": 0.95,
     "shop/repo.py::save_order": 0.0,
 }
+
+def make_box(with_map: bool = True):
+    from liniennetz.graph.build import build_graph
+    from liniennetz.harness.position import PositionTracker
+    from liniennetz.harness.tools import Toolbox
+    from liniennetz.maps.model import build_map
+    g = build_graph(FIX)
+    m = build_map("K4", SCORES, g, words, budget=10_000) if with_map else None
+    return Toolbox(FIX, g, m, PositionTracker(g, m) if m else None)
