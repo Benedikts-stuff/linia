@@ -1,0 +1,8 @@
+diff --git a/shop/repo.py b/shop/repo.py
+--- a/shop/repo.py
++++ b/shop/repo.py
+@@ -1,2 +1,4 @@
++MAX_ITEMS = 100
++
+ def save_order(items, total):
+     return {"items": items, "total": total}

@@ -1,0 +1,13 @@
+diff --git a/shop/pricing.py b/shop/pricing.py
+--- a/shop/pricing.py
++++ b/shop/pricing.py
+@@ -2,5 +2,9 @@ def apply_discount(total, code):
+     if code == "TEN":
+         return total * 0.9
+     return total
++
++
++def normalize(code):
++    return code.upper()
+ 
+ def compute_total(items, code=None):
