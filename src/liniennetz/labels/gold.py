@@ -27,7 +27,9 @@ def fix_functions(patch: str, sources: dict[str, str]) -> set[str]:
     counts for the function F of the preceding code line among the hunk's source lines if it is not
     blank, is indented deeper than F's def line, and no added code line since that source line was
     indented at most as deep: a new def, class, decorator or statement at F's level closes F. Code
-    lines are neither blank nor comment-only; the other lines neither open nor close F (Ruling 33).
+    lines are neither blank nor comment-only. A comment-only source line opens F only while no F is
+    open, so a hunk may start with comments inside F; it never closes or switches F. Blank lines
+    neither open nor close F (Rulings 33 and 38).
     """
     fixes: set[str] = set()
     for path, patched_file in _base_files(patch):
@@ -58,9 +60,10 @@ def _hunk_fixes(hunk: Hunk, path: str, graph: CodeGraph, lines: list[str]) -> se
             node = graph.node_at(path, line.source_line_no)
             if line.is_removed and node is not None:
                 fixes.add(node.id)
-            # Blank and comment-only lines neither open nor close a block, as in Python. Such a line
+            # Blank and comment-only lines neither close nor switch a block, as in Python. Such a line
             # after F's last statement lies in no function; lines appended after it still belong to F.
-            if _is_code(line.value):
+            # A comment only opens F when none is open, as when a hunk starts with comments inside F.
+            if _is_code(line.value) or (owner is None and line.value.strip()):
                 owner = node
         elif line.is_added and owner is not None and line.value.strip():
             # start_line is the def line or its first decorator, indented alike.

@@ -27,8 +27,8 @@ class PositionTracker:
     def visit_node(self, node_id: str) -> None:
         """Move to the node's station, else to the nearest one at most POSITION_SNAP_DEPTH call edges away.
 
-        Edges count in both directions; ties go to the lower sid number. Without a station in reach the
-        position stays.
+        Edges count in both directions, but the way never passes a test function (Ruling 44); the node itself
+        may be one. Ties go to the lower sid number. Without a station in reach the position stays.
         """
         if (sid := self._nearest_station(node_id)) is not None:
             self.visit_station(sid)
@@ -51,14 +51,22 @@ class PositionTracker:
         return self._graph.nodes[self._map.station(sid).node_id]
 
     def _nearest_station(self, start: str) -> str | None:
-        """Breadth-first search over callers and callees, level by level."""
+        """Breadth-first search over callers and callees that are no test functions, level by level."""
         level, seen = {start}, {start}
         for _ in range(POSITION_SNAP_DEPTH):
             if (sid := self._lowest_sid(level)) is not None:
                 return sid
-            level = {n for node in level for n in self._graph.callers(node) | self._graph.callees(node)} - seen
+            level = {n for node in level for n in self._neighbours(node)} - seen
             seen |= level
         return self._lowest_sid(level)
+
+    def _neighbours(self, node: str) -> set[str]:
+        """Callers and callees of node that are no test functions, also if node is one.
+
+        Unlike CodeGraph.non_test_neighbours, which gives a test function none: a search may start in a test.
+        """
+        found = self._graph.callers(node) | self._graph.callees(node)
+        return {n for n in found if not self._graph.nodes[n].is_test}
 
     def _lowest_sid(self, nodes: set[str]) -> str | None:
         sids = [station.sid for node in nodes if (station := self._map.by_node(node)) is not None]

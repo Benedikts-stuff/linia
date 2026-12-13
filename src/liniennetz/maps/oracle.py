@@ -45,8 +45,18 @@ def covered_fixes(m: StationMap, graph: CodeGraph, fixes: set[str],
     (CodeGraph.non_test_neighbours, Ruling 22): a test that calls a station and a fix function does
     not connect them. A fix function that is a test function or not a node of graph is never covered.
     """
+    return covered_by(m, fix_balls(graph, fixes, radius))
+
+
+def fix_balls(graph: CodeGraph, fixes: set[str], radius: int = COVERAGE_RADIUS) -> dict[str, set[str]]:
+    """Per fix function the nodes that covered_fixes searches for a station; the same for every map on graph."""
+    return {fix: _ball(graph, fix, radius) for fix in fixes}
+
+
+def covered_by(m: StationMap, balls: dict[str, set[str]]) -> set[str]:
+    """The fix functions whose ball (fix_balls) holds a station of m."""
     stations = {s.node_id for s in m.stations}
-    return {fix for fix in fixes if not _ball(graph, fix, radius).isdisjoint(stations)}
+    return {fix for fix, ball in balls.items() if not ball.isdisjoint(stations)}
 
 
 def _may_feed(task: TaskLabels, target: TaskLabels, allowed_ids: set[str] | None) -> bool:

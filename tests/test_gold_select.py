@@ -364,6 +364,35 @@ def test_lines_appended_after_a_trailing_comment_count_for_the_function():
 def test_a_comment_before_a_new_function_does_not_make_it_a_fix_function():
     assert fix_functions(COMMENTED_NEW_FUNCTION, {"checks.py": CHECKS}) == set()
 
+# Ruling 38 (amends Ruling 33): a comment-only line opens F only while no F is open, and never closes or switches F.
+# So a hunk whose leading context lines are comments inside F still gives the lines inserted after them to F.
+
+WRITER = """\
+class SQLDispatcher:
+    def write(self, df, table):
+        self.check(df)
+        # Write in chunks: a single INSERT of a large frame
+        # exceeds the statement size of some databases, and
+        # the chunk size below suits all supported backends.
+        return self.flush(df, table)
+"""
+
+AFTER_COMMENT_CONTEXT = """\
+diff --git a/sql.py b/sql.py
+--- a/sql.py
++++ b/sql.py
+@@ -4,4 +4,6 @@ class SQLDispatcher:
+         # Write in chunks: a single INSERT of a large frame
+         # exceeds the statement size of some databases, and
+         # the chunk size below suits all supported backends.
++        if df.empty:
++            return None
+         return self.flush(df, table)
+"""
+
+def test_lines_inserted_after_comment_context_inside_a_function_count_for_it():
+    assert fix_functions(AFTER_COMMENT_CONTEXT, {"sql.py": WRITER}) == {"sql.py::SQLDispatcher.write"}
+
 def test_eligible_means_one_to_five_fix_functions():
     assert [eligible({f"f{j}" for j in range(k)}) for k in (0, 1, 5, 6)] == [False, True, True, False]
 

@@ -9,6 +9,7 @@ import json
 import re
 import shutil
 import subprocess
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,9 @@ _JUMP_MAX_HITS = 5
 _MAX_NEIGHBOURS = 10  # callers and callees each in a station's result
 _NONE = "–"
 _STATION_ID = re.compile(r"◉?\s*[Ss]?(\d+)")
+# Jedi's and parso's caches are process-wide, and parso iterates over its parser cache on every parse: with run
+# --workers > 1 (threads), a Jedi search and the clearing at a task's start take turns.
+_JEDI_LOCK = threading.Lock()
 
 
 def _schema(name: str, description: str, properties: dict[str, dict], required: list[str]) -> dict:
@@ -79,12 +83,13 @@ class Toolbox:
     """The tools of one run on the repo at repo_root; m and tracker are None without a map (K0).
 
     Creating one empties Jedi's process-wide caches (Ruling 35), so springe in a task does not depend on what
-    earlier tasks of the process parsed.
+    earlier tasks of the process parsed; Jedi searches of other threads finish first (_JEDI_LOCK).
     """
 
     def __init__(self, repo_root: Path, graph: CodeGraph, m: StationMap | None,
                  tracker: PositionTracker | None) -> None:
-        jedi.cache.clear_time_caches(delete_all=True)  # delete_all: parso's parser cache too
+        with _JEDI_LOCK:
+            jedi.cache.clear_time_caches(delete_all=True)  # delete_all: parso's parser cache too
         # absolute also for Jedi: under a relative project path jedi 0.20.2 raises KeyError for dotted names
         self._root = repo_root.resolve()
         self._graph = graph
@@ -179,11 +184,12 @@ class Toolbox:
         """
         locations: list[str] = []
         try:
-            for name in jedi.Project(self._root).search(symbol):
-                if (location := self._location(name)) is not None and location not in locations:
-                    locations.append(location)
-                    if len(locations) == _JUMP_MAX_HITS:
-                        break
+            with _JEDI_LOCK:
+                for name in jedi.Project(self._root).search(symbol):
+                    if (location := self._location(name)) is not None and location not in locations:
+                        locations.append(location)
+                        if len(locations) == _JUMP_MAX_HITS:
+                            break
         except Exception as error:  # e.g. one file Jedi cannot handle: the finds until then still reach the model
             failure = f"Jedi-Suche fehlgeschlagen: {str(error) or type(error).__name__}"
             if not locations:

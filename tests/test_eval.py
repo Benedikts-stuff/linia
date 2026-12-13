@@ -191,6 +191,20 @@ def test_g0_tie_with_the_llm_map_is_not_ahead():
     assert res.reason == ("kein Kriterium für weiter, weiter-angepasst oder stopp erfüllt; "
                           "K4 nicht vor K3: Mischform prüfen")
 
+@pytest.mark.parametrize("k4, k3, verdict, note", [
+    (K1, K1, "stopp", None),  # a tie with K3, but K4 does not beat K1: no Mischform check
+    ([i < 164 for i in range(N)], [i < 164 for i in range(N)], "stopp", "K4 nicht vor K3: Mischform prüfen"),
+    ([i < 200 for i in range(N)], [i < 200 for i in range(N)], "grauzone", "K4 nicht vor K3: Mischform prüfen"),
+    (K1, K3, "stopp", "LLM-Karte vorn: Mischform prüfen"),  # the LLM map ahead: noted under every verdict
+])
+def test_g0_names_a_tie_with_the_llm_map_only_when_k4_beats_k1(k4, k3, verdict, note):
+    # Ruling 42: the Mischform check after a tie belongs to K4 beating K1; "LLM-Karte vorn" names the first fallback.
+    res = g0_decision(k4, K1, k3, HARD)
+    assert res.verdict == verdict
+    assert ("Mischform" in res.reason) == (note is not None)
+    if note is not None:
+        assert res.reason.endswith(f"; {note}")
+
 def test_g0_stopp_needs_the_hard_cases_below_10_points():
     k1, hard, k3 = [100 <= i < 260 for i in range(N)], [i < 100 for i in range(N)], [i < 150 for i in range(N)]
     ten = g0_decision([(i < 10) or (110 <= i < 260) for i in range(N)], k1, k3, hard)

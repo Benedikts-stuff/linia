@@ -32,13 +32,15 @@ import shutil
 import subprocess
 import sys
 import time
+import types
 from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from liniennetz.graph.model import CodeGraph
 from liniennetz.maps import aider_map, aider_rank
-from liniennetz.maps.aider_map import AiderRanking, RankedTag, ranking_scores, run_aider_map, run_aider_ranking
+from liniennetz.maps.aider_map import (AiderRanking, RankedTag, aider_version, ranking_scores, run_aider_map,
+                                       run_aider_ranking)
 from tests.helpers import graph_of
 
 def test_blocks_at_module_level_end_the_class_before_them():
@@ -324,11 +326,11 @@ def test_ranking_scores_follow_aiders_rank_order_over_non_test_functions(tmp_pat
     ranked = [RankedTag("geo/shapes.py", 19, "area"), RankedTag("geo/shapes.py", 5, "Square"),
               RankedTag("geo/shapes.py", 2, "area"), RankedTag("tests/test_shapes.py", 1, "test_area"),
               RankedTag("geo/shapes.py", 8, "side"), RankedTag("geo/shapes.py", 13, "area"),
-              RankedTag("geo/shapes.py", 7, "area"), RankedTag("geo/shapes.py", 16, "helper"),
-              RankedTag("geo/shapes.py", 16, "helper"), RankedTag("geo/gone.py", 1, "helper")]
-    # Kept in rank order: Circle.area, then the method of the same name in Square through its setter, then helper.
-    # Dropped before counting: the alias (no function named area around line 19), the class, the test function,
-    # the nested function, the getter of Square.area and the second helper (repeats), the file outside the graph.
+              RankedTag("geo/shapes.py", 16, "helper"), RankedTag("geo/shapes.py", 16, "helper"),
+              RankedTag("geo/gone.py", 1, "helper")]
+    # Kept in rank order: Circle.area, then the method of the same name in Square, named by its setter alone, then
+    # helper. Dropped before counting: the alias (no function named area around line 19), the class, the test
+    # function, the nested function, the second helper (a repeat), the file outside the graph.
     assert ranking_scores(ranked, graph_of(tmp_path, SHAPES)) == pytest.approx({
         "geo/shapes.py::Circle.area": 1.0, "geo/shapes.py::Square.area": 2 / 3, "geo/shapes.py::helper": 1 / 3})
 
@@ -367,6 +369,47 @@ def test_the_helper_prints_aiders_version_then_one_line_per_ranked_definition(tm
     assert out == ('{"aider_version": "0.86.2"}\n{"path": "pkg/a.py", "line": 5, "name": "run"}\n'
                    '{"path": "pkg/c.py", "line": 1, "name": "C"}\n')
     assert "Initial repo scan" in err  # aider's messages stay off the JSON lines
+
+def test_the_helper_prints_only_aiders_version_when_asked(monkeypatch, capsys):
+    # Ruling 43: maps --kind K1 checks the version once before it builds any map.
+    monkeypatch.setattr(aider_rank, "_version", lambda: "0.86.2")
+    assert aider_rank.main(["aider_rank.py", "--version"]) == 0
+    assert capsys.readouterr().out == '{"aider_version": "0.86.2"}\n'
+
+def fake_module(name, **attributes):
+    module = types.ModuleType(name)
+    module.__dict__.update(attributes)
+    return module
+
+def test_the_helper_ranks_with_the_inputs_of_show_repo_map(tmp_path, monkeypatch):
+    # aider --show-repo-map ranks with no chat files and with the words of the empty message as mentioned names: {""}.
+    root = tmp_path.resolve()
+    asked = {}
+
+    class GitRepo:
+        def __init__(self, io, fnames, git_dname, aider_ignore_file=None):
+            self.root = git_dname
+
+        def get_tracked_files(self):
+            return ["pkg/b.py", "pkg/a.py", "pkg/b.py"]
+
+        def abs_root_path(self, path):
+            return f"{self.root}/{path}"
+
+    class RepoMap:
+        def __init__(self, root, io):
+            pass
+
+        def get_ranked_tags(self, **inputs):
+            asked.update(inputs)
+            return []
+
+    for name, attributes in {"aider": {"__version__": "0.86.2"}, "aider.io": {"InputOutput": lambda **_: None},
+                             "aider.repo": {"GitRepo": GitRepo}, "aider.repomap": {"RepoMap": RepoMap}}.items():
+        monkeypatch.setitem(sys.modules, name, fake_module(name, **attributes))
+    assert aider_rank._ranked_tags(root) == ("0.86.2", [])
+    assert asked == {"chat_fnames": set(), "other_fnames": [f"{root}/pkg/a.py", f"{root}/pkg/b.py"],
+                     "mentioned_fnames": set(), "mentioned_idents": {""}}
 
 def test_the_helper_imports_only_the_standard_library_and_aider():
     # It runs under aider's interpreter, which has neither liniennetz nor its dependencies.
@@ -440,6 +483,46 @@ def test_run_aider_ranking_raises_runtime_error_when_the_helper_fails(tmp_path, 
     with pytest.raises(RuntimeError, match=message):
         run_aider_ranking(tmp_path)
     assert not Path(calls[0][1]["env"]["HOME"]).exists()
+
+def test_a_failing_helper_reports_the_end_of_its_stderr(tmp_path, monkeypatch):
+    # aider's scan message and progress frames come first; the cause is in the last lines.
+    aider_on_path(tmp_path, monkeypatch)
+    frames = "\n".join(f"Scanning repo: {i}%|" for i in range(100))
+    traceback = ["Traceback (most recent call last):", *(f'  File "aider/repomap.py", line {i}' for i in range(20)),
+                 "AttributeError: 'RepoMap' object has no attribute 'get_ranked_tags'"]
+    stand_in_for_the_helper(monkeypatch, returncode=1, stderr=(
+        "Initial repo scan can be slow in larger repos, but only happens once.\n" + frames + "\n\n"
+        + "\n".join(traceback) + "\n"))
+    with pytest.raises(RuntimeError) as info:
+        run_aider_ranking(tmp_path)
+    message = str(info.value)
+    assert message.endswith("\n".join(traceback[-20:]))
+    assert "Initial repo scan" not in message and "Scanning repo" not in message and len(message.splitlines()) == 20
+
+@pytest.mark.parametrize("stdout, number, line", [
+    ("Initial repo scan\n", 1, "'Initial repo scan'"),
+    ("", 1, "''"),
+    ('{"aider_version": "0.86.2"}\n{"path": "shop/api.py"}\n', 2, """'{"path": "shop/api.py"}'"""),
+    ('{"aider_version": "0.86.2"}\n' + "x" * 300 + "\n", 2, "'" + "x" * 200 + "…'"),
+])
+def test_unreadable_helper_output_names_the_line(tmp_path, monkeypatch, stdout, number, line):
+    aider_on_path(tmp_path, monkeypatch)
+    stand_in_for_the_helper(monkeypatch, stdout=stdout)
+    with pytest.raises(RuntimeError, match="nicht lesbar") as info:
+        run_aider_ranking(tmp_path)
+    assert str(info.value).endswith(f" in Zeile {number}: {line}")
+
+def test_aider_version_asks_the_helper_under_aiders_interpreter(tmp_path, monkeypatch):
+    python = aider_on_path(tmp_path, monkeypatch)
+    calls = stand_in_for_the_helper(monkeypatch, stdout='{"aider_version": "0.85.1"}\n')
+    assert aider_version() == "0.85.1"
+    [(command, kwargs, home_was_empty)] = calls
+    assert command == [str(python), "-P", aider_rank.__file__, "--version"]
+    assert kwargs["env"] == {"PATH": os.environ["PATH"], "HOME": kwargs["env"]["HOME"], "PYTHONHASHSEED": "0",
+                             "LITELLM_LOCAL_MODEL_COST_MAP": "True"} and home_was_empty
+    stand_in_for_the_helper(monkeypatch, returncode=1, stderr="ModuleNotFoundError: No module named 'aider'")
+    with pytest.raises(RuntimeError, match="Aider-Version.*No module named"):
+        aider_version()
 
 def test_run_aider_ranking_raises_os_error_without_aider_or_its_interpreter(tmp_path, monkeypatch):
     monkeypatch.setenv("PATH", str(tmp_path / "leer"))

@@ -1,6 +1,7 @@
 from liniennetz.graph.build import build_graph, index_source
 from liniennetz.graph.model import CodeGraph
-from liniennetz.labels.anchors import distance, extract_mentions, find_anchors, is_hard, path_distance
+from liniennetz.labels.anchors import (distance, extract_mentions, find_anchors, is_hard, nearest_fix_path,
+                                       path_distance)
 from liniennetz.labels.routes import label_task, shortest_route
 from tests.helpers import FIX, FIXDIR, ROUNDTRIP, graph_of
 
@@ -124,6 +125,14 @@ def test_a_test_function_never_connects_an_anchor_and_a_fix_function(tmp_path):
     nodes |= index_source("tests/util.py", "def t():\n    pass\n")
     forward = CodeGraph(nodes, {"m.py::a": {"tests/util.py::t"}, "tests/util.py::t": {"m.py::f"}})
     assert distance(forward, ["m.py::a"], {"m.py::f"}) is None
+
+def test_a_search_for_fix_functions_that_are_all_test_functions_stops_at_once(tmp_path, monkeypatch):
+    # Neither pass ever reaches a test function (Ruling 22), so there is nothing to search for.
+    g = graph_of(tmp_path, ROUNDTRIP)
+    steps = []
+    monkeypatch.setattr(CodeGraph, "non_test_neighbours", lambda self, *args, **kwargs: steps.append(args) or set())
+    assert nearest_fix_path(g, ["pkg/api.py::export"], {"tests/test_roundtrip.py::test_roundtrip"}) is None
+    assert steps == []
 
 def test_path_distance_and_labels_with_anchors_but_no_connection(tmp_path):
     assert (path_distance(None), path_distance(["m.py::a"]), path_distance(["m.py::a", "m.py::b"])) == (None, 0, 1)

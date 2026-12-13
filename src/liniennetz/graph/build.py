@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import ast
 import os
-from collections.abc import Iterator
+from collections import defaultdict
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -42,8 +43,7 @@ def build_graph(repo_root: Path, resolver: str = "name") -> CodeGraph:
         raise ValueError(f"Unbekannter Resolver {resolver!r}; erlaubt sind 'name' und 'jedi'.")
     nodes, skipped = index_functions(repo_root)
     if resolver == "name":
-        paths = sorted({node.path for node in nodes.values()})
-        resolve = NameResolver(nodes, {path: module_imports(repo_root, path) for path in paths}).resolve
+        resolve = name_resolver(repo_root, nodes, sorted({node.path for node in nodes.values()})).resolve
     else:
         resolve = JediResolver(repo_root, nodes).resolve
     edges: dict[str, set[str]] = {}
@@ -76,21 +76,24 @@ def module_imports(repo_root: Path, path: str) -> set[str]:
     submodule x/y. Relative imports count from the package of path; absolute imports are also
     looked up below src/.
     """
-    package = path.split("/")[:-1]
-    absolute_roots = tuple(root for root in _SOURCE_ROOTS if (repo_root / root).is_dir())
-    found: set[str] = set()
-    for node in ast.walk(_parse(path, _read(repo_root, path))):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                found |= _module_files(repo_root, alias.name.split("."), absolute_roots)
-        elif isinstance(node, ast.ImportFrom) and (base := _import_base(package, node)) is not None:
-            roots = absolute_roots if node.level == 0 else ("",)
-            found |= _module_files(repo_root, base, roots)
-            package_roots = tuple(root for root in roots if (repo_root / root / "/".join(base)).is_dir())
-            for alias in node.names:
-                if alias.name != "*":
-                    found |= _module_files(repo_root, [*base, alias.name], package_roots)
-    return found
+    return _scan_imports(repo_root, path)[0]
+
+
+def import_bindings(repo_root: Path, path: str) -> dict[str, set[str]]:
+    """Names that the from-imports of the file path bind, anywhere in the file, each with the ids it may stand for.
+
+    from x import y binds y, from x import y as z binds z, both to the id of a module-level function y in a
+    repo file of x as module_imports finds it; an id counts only if it is a node. import x and star imports
+    bind no function here.
+    """
+    return _scan_imports(repo_root, path)[1]
+
+
+def name_resolver(repo_root: Path, nodes: dict[str, FunctionNode], paths: Iterable[str]) -> NameResolver:
+    """NameResolver over nodes with the imports and import bindings of the callers' files paths, one parse each."""
+    scans = {path: _scan_imports(repo_root, path) for path in paths}
+    return NameResolver(nodes, {path: files for path, (files, _) in scans.items()},
+                        {path: bound for path, (_, bound) in scans.items()})
 
 
 def is_test_path(path: str) -> bool:
@@ -152,6 +155,29 @@ def _definitions(node: ast.AST, prefix: str = "") -> Iterator[tuple[str, _Functi
             yield from _definitions(child, f"{prefix}{child.name}.")
         elif isinstance(child, (ast.stmt, ast.excepthandler, ast.match_case)):
             yield from _definitions(child, prefix)
+
+
+def _scan_imports(repo_root: Path, path: str) -> tuple[set[str], dict[str, set[str]]]:
+    """module_imports and import_bindings of the file path."""
+    package = path.split("/")[:-1]
+    absolute_roots = tuple(root for root in _SOURCE_ROOTS if (repo_root / root).is_dir())
+    found: set[str] = set()
+    bound: dict[str, set[str]] = defaultdict(set)
+    for node in ast.walk(_parse(path, _read(repo_root, path))):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                found |= _module_files(repo_root, alias.name.split("."), absolute_roots)
+        elif isinstance(node, ast.ImportFrom) and (base := _import_base(package, node)) is not None:
+            roots = absolute_roots if node.level == 0 else ("",)
+            modules = _module_files(repo_root, base, roots)
+            found |= modules
+            package_roots = tuple(root for root in roots if (repo_root / root / "/".join(base)).is_dir())
+            for alias in node.names:
+                if alias.name != "*":
+                    found |= _module_files(repo_root, [*base, alias.name], package_roots)
+                    if modules:
+                        bound[alias.asname or alias.name] |= {node_id(module, alias.name) for module in modules}
+    return found, dict(bound)
 
 
 def _read(repo_root: Path, path: str) -> str:

@@ -4,11 +4,13 @@ aider_map.run_aider_ranking runs this file under aider's interpreter (aider-chat
 standard library and aider:
 
     <aider's python> -P aider_rank.py <repo_root>
+    <aider's python> -P aider_rank.py --version
 
 It ranks as `aider --show-repo-map` does for a repo without chat files and messages: all tracked files, no chat
-files, no mentioned files or identifiers. Aider's tags cache stays in memory, so nothing is written into the work
-tree, and no model is called. It prints a JSON line with aider's version, then one per ranked definition, best first:
-its path relative to the root, the 1-based line of its name, and its name.
+files, no mentioned files, and as mentioned identifiers the words of the empty message. Aider's tags cache stays in
+memory, so nothing is written into the work tree, and no model is called. It prints a JSON line with aider's version,
+then one per ranked definition, best first: its path relative to the root, the 1-based line of its name, and its
+name. With --version it prints the version line alone (aider_map.aider_version, Ruling 43).
 """
 
 from __future__ import annotations
@@ -22,10 +24,12 @@ from typing import Any
 
 
 def main(argv: list[str]) -> int:
-    root = Path(argv[1]).resolve()
     out = sys.stdout
     with contextlib.redirect_stdout(sys.stderr):  # aider's messages and prints stay off the JSON lines
-        version, ranked = _ranked_tags(root)
+        if argv[1] == "--version":
+            version, ranked = _version(), []
+        else:
+            version, ranked = _ranked_tags(Path(argv[1]).resolve())
     print(json.dumps({"aider_version": version}), file=out)
     for definition in definitions(ranked):
         print(json.dumps(definition), file=out)
@@ -42,12 +46,17 @@ def definitions(ranked: Iterable[tuple]) -> Iterator[dict[str, Any]]:
             yield {"path": tag.rel_fname, "line": tag.line + 1, "name": tag.name}
 
 
+def _version() -> str:
+    from aider import __version__
+
+    return __version__
+
+
 def _ranked_tags(root: Path) -> tuple[str, list[tuple]]:
     """Aider's version and RepoMap.get_ranked_tags with the inputs of --show-repo-map in the work tree at root.
 
     Exits with an error if root is not the top of a git work tree or aider finds no tracked file there.
     """
-    from aider import __version__
     from aider.io import InputOutput
     from aider.repo import GitRepo
     from aider.repomap import RepoMap
@@ -67,10 +76,10 @@ def _ranked_tags(root: Path) -> tuple[str, list[tuple]]:
     files = [repo.abs_root_path(path) for path in sorted(set(repo.get_tracked_files()))]
     if not files:  # aider would print no map; a checkout has files, so git failed, e.g. on a moved cache
         raise SystemExit(f"{root}: aider findet keine versionierten Dateien.")
-    # aider itself passes {""}, the words of the empty message; no path part and in practice no tag name is "".
+    # {""}: as Coder.get_ident_mentions gives it for --show-repo-map, the words of the empty message.
     ranked = InMemoryRepoMap(root=repo.root, io=io).get_ranked_tags(
-        chat_fnames=set(), other_fnames=files, mentioned_fnames=set(), mentioned_idents=set())
-    return __version__, ranked
+        chat_fnames=set(), other_fnames=files, mentioned_fnames=set(), mentioned_idents={""})
+    return _version(), ranked
 
 
 if __name__ == "__main__":

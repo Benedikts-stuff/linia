@@ -1,8 +1,11 @@
 """Regel-Karte K1 from aider's own repo-map ranking, and PageRank on the Straßennetz as a stand-in for it.
 
-K1 scores come from run_aider_ranking and ranking_scores (Ruling 23). run_aider_map, parse_aider_map and aider_scores
-read the map that `aider --show-repo-map` prints, sorted by file path; they stay as the cross-check of the ranking.
-That map shows the top of the ranking, plus the first lines of the scopes around it.
+K1 scores come from run_aider_ranking and ranking_scores (Ruling 23); aider_version checks the pinned version first
+(Ruling 43). run_aider_map, parse_aider_map and aider_scores read the map that `aider --show-repo-map` prints, sorted by
+file path; they stay as the cross-check of the ranking. The check is that the ranking's top k definitions are in the
+printed map, except in files whose header aider cuts at 100 characters. Not every printed id ranks near the top: aider
+also prints the opening lines of the scopes around a shown definition, such as a class's first method or an enclosing
+function, as context.
 """
 
 from __future__ import annotations
@@ -23,9 +26,11 @@ from pathlib import Path
 import networkx as nx
 
 from liniennetz.config import SEED
-from liniennetz.graph.model import CodeGraph, FunctionNode, node_id
+from liniennetz.graph.model import CodeGraph, FunctionNode, innermost, node_id
 
 _AIDER_TIMEOUT = 600  # seconds
+_STDERR_LINES = 20  # of the helper's stderr in an error: aider's scan message and progress frames come first
+_SHOWN_CHARS = 200  # of an unreadable line of the helper in an error
 _AIDER_FLAGS = (
     # Pinned, or aider picks the model by the API keys and configuration it finds. The model's
     # tokenizer counts the budget, and only with a known context window does aider multiply the
@@ -74,22 +79,18 @@ def run_aider_ranking(repo_root: Path) -> AiderRanking:
     fixed PYTHONHASHSEED (aider's ranking iterates over sets of strings, so the seed makes it nearly repeatable) and
     litellm's bundled model cost map. So no configuration, key or .env file of the caller reaches aider, nothing is
     downloaded, no model is called and nothing is written into the work tree. Raises OSError if aider or its
-    interpreter is missing, and RuntimeError with the helper's stderr if it fails, runs longer than 600 seconds or
-    prints something unreadable.
+    interpreter is missing, and RuntimeError with the end of the helper's stderr if it fails, runs longer than 600
+    seconds or prints something unreadable.
     """
-    command = [_aider_python(), "-P", str(_RANKING_HELPER), str(repo_root.resolve())]
-    with tempfile.TemporaryDirectory(prefix="liniennetz-aider-") as home:
-        env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": home, "PYTHONHASHSEED": str(SEED),
-               "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
-        try:
-            result = subprocess.run(command, cwd=home, capture_output=True, text=True, timeout=_AIDER_TIMEOUT,
-                                    env=env)
-        except subprocess.TimeoutExpired as error:
-            raise RuntimeError(f"Aider-Rangfolge für {repo_root} nach {_AIDER_TIMEOUT} s abgebrochen") from error
-    if result.returncode != 0:
-        raise RuntimeError(f"Aider-Rangfolge für {repo_root} fehlgeschlagen (Exit-Code {result.returncode}): "
-                           f"{result.stderr.strip()}")
-    return _parse_ranking(result.stdout)
+    return _parse_ranking(_run_helper(str(repo_root.resolve()), f"Aider-Rangfolge für {repo_root}"))
+
+
+def aider_version() -> str:
+    """Version of the aider on PATH, as the helper reads it under aider's interpreter (aider.__version__).
+
+    Raises OSError and RuntimeError like run_aider_ranking.
+    """
+    return _parse_ranking(_run_helper("--version", "Aider-Version")).version
 
 
 def ranking_scores(tags: Iterable[RankedTag], graph: CodeGraph) -> dict[str, float]:
@@ -104,11 +105,11 @@ def ranking_scores(tags: Iterable[RankedTag], graph: CodeGraph) -> dict[str, flo
         index[node.path, node.qualname.rpartition(".")[2]].append(node)
     ids: dict[str, None] = {}
     for tag in tags:
-        hits = [node for node in index.get((tag.path, tag.name), ()) if node.start_line <= tag.line <= node.end_line]
-        named = max(hits, key=lambda node: (node.start_line, -node.end_line), default=None)
+        named = innermost(node for node in index.get((tag.path, tag.name), ())
+                          if node.start_line <= tag.line <= node.end_line)
         if named is not None and not named.is_test:
             ids.setdefault(named.id)
-    return {nid: 1 - i / len(ids) for i, nid in enumerate(ids)}
+    return _linear_scores(list(ids))
 
 
 def run_aider_map(repo_root: Path, map_tokens: int) -> str:
@@ -185,8 +186,7 @@ def aider_scores(text: str, graph: CodeGraph) -> dict[str, float]:
 
     Ids that are not nodes of graph are dropped before counting; test functions are nodes and count.
     """
-    ids = [nid for nid in parse_aider_map(text) if nid in graph.nodes]
-    return {nid: 1 - i / len(ids) for i, nid in enumerate(ids)}
+    return _linear_scores([nid for nid in parse_aider_map(text) if nid in graph.nodes])
 
 
 def pagerank_scores(graph: CodeGraph) -> dict[str, float]:
@@ -201,6 +201,33 @@ def pagerank_scores(graph: CodeGraph) -> dict[str, float]:
     calls.add_edges_from((caller, callee) for caller in nodes
                          for callee in sorted(graph.callees(caller)) if callee in non_test)
     return nx.pagerank(calls)
+
+
+def _linear_scores(ids: list[str]) -> dict[str, float]:
+    """Score 1 - i/n of the i-th of the n ids (from i = 0)."""
+    return {nid: 1 - i / len(ids) for i, nid in enumerate(ids)}
+
+
+def _run_helper(argument: str, what: str) -> str:
+    """stdout of the helper aider_rank.py with argument, run as run_aider_ranking describes; what names the call in
+    errors."""
+    command = [_aider_python(), "-P", str(_RANKING_HELPER), argument]
+    with tempfile.TemporaryDirectory(prefix="liniennetz-aider-") as home:
+        env = {"PATH": os.environ.get("PATH", os.defpath), "HOME": home, "PYTHONHASHSEED": str(SEED),
+               "LITELLM_LOCAL_MODEL_COST_MAP": "True"}
+        try:
+            result = subprocess.run(command, cwd=home, capture_output=True, text=True, timeout=_AIDER_TIMEOUT,
+                                    env=env)
+        except subprocess.TimeoutExpired as error:
+            raise RuntimeError(f"{what} nach {_AIDER_TIMEOUT} s abgebrochen") from error
+    if result.returncode != 0:
+        raise RuntimeError(f"{what} fehlgeschlagen (Exit-Code {result.returncode}): {_tail(result.stderr)}")
+    return result.stdout
+
+
+def _tail(text: str) -> str:
+    """The last _STDERR_LINES non-blank lines of text."""
+    return "\n".join([line for line in text.splitlines() if line.strip()][-_STDERR_LINES:])
 
 
 def _aider_python() -> str:
@@ -220,13 +247,22 @@ def _aider_python() -> str:
 
 
 def _parse_ranking(stdout: str) -> AiderRanking:
-    """The helper's lines: aider's version, then one ranked definition each."""
+    """The helper's lines: aider's version, then one ranked definition each.
+
+    Raises RuntimeError naming the first line it cannot read, cut to _SHOWN_CHARS characters.
+    """
+    lines = stdout.splitlines() or [""]
+    number, tags = 1, []
     try:
-        head, *rows = (json.loads(line) for line in stdout.splitlines())
-        tags = tuple(RankedTag(row["path"], row["line"], row["name"]) for row in rows)
-        return AiderRanking(head["aider_version"], tags)
+        version = json.loads(lines[0])["aider_version"]
+        for number, line in enumerate(lines[1:], start=2):
+            row = json.loads(line)
+            tags.append(RankedTag(row["path"], row["line"], row["name"]))
     except (ValueError, KeyError, TypeError) as error:
-        raise RuntimeError(f"Ausgabe der Aider-Rangfolge nicht lesbar: {error!r}") from error
+        line = lines[number - 1]
+        shown = line if len(line) <= _SHOWN_CHARS else line[:_SHOWN_CHARS] + "…"
+        raise RuntimeError(f"Ausgabe von aider_rank.py nicht lesbar: {error!r} in Zeile {number}: {shown!r}") from error
+    return AiderRanking(version, tuple(tags))
 
 
 @contextmanager

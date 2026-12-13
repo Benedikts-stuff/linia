@@ -4,7 +4,7 @@ from tests.helpers import FIX
 
 import jedi
 from liniennetz.config import AMBIGUOUS_MAX_CANDIDATES
-from liniennetz.graph.build import CallSite, extract_calls, index_functions, module_imports
+from liniennetz.graph.build import CallSite, extract_calls, import_bindings, index_functions, module_imports
 from liniennetz.graph.resolve import EdgeCheck, JediResolver, NameResolver, jedi_edge_check, jedi_precision
 
 EXPECTED = [
@@ -175,16 +175,84 @@ def test_a_plain_name_call_links_only_module_level_functions(tmp_path):
         ("pkg/a.py::use", "pkg/b.py::helper"),
     ]
 
+BUILTIN_NAMES = {
+    "pkg/__init__.py": "",
+    "pkg/grammar.py": (
+        "def range(start, stop):\n"
+        "    return [start, stop]\n"
+        "\n"
+        "def max(a, b):\n"
+        "    return a\n"
+        "\n"
+        "def upto(n):\n"
+        "    return n\n"
+        "\n"
+        "def use():\n"
+        "    return range(0, 3)\n"           # this file's own range
+    ),
+    "pkg/plain.py": "def count():\n    return range(3)\n",  # neither defines nor imports range: the builtin
+    "pkg/modules.py": (
+        "import pkg.grammar\n"
+        "from pkg import grammar\n"
+        "\n"
+        "def count():\n"
+        "    return range(3), max(1, 2)\n"   # the module is imported, the names are not bound: builtins
+    ),
+    "pkg/binds.py": (
+        "from pkg.grammar import max\n"
+        "from .grammar import upto as range\n"
+        "\n"
+        "def pick(a, b):\n"
+        "    return max(a, b), range(3)\n"   # bound by the from-imports: grammar's max and upto
+    ),
+    "pkg/alias.py": (
+        "from pkg.grammar import range as rng\n"
+        "\n"
+        "def count():\n"
+        "    return range(3)\n"              # the import binds rng, so range is still the builtin
+    ),
+}
+
+def test_a_builtin_name_links_only_a_function_of_its_file_or_one_bound_by_a_from_import(tmp_path):
+    # Ruling 37: Python looks a plain name up in the module's globals before the builtins, so range(3) calls another
+    # file's range only if a from-import binds the name; neither the imported-file nor the global fallback applies.
+    write(tmp_path, BUILTIN_NAMES)
+    assert edges(build_graph(tmp_path)) == [
+        ("pkg/binds.py::pick", "pkg/grammar.py::max"),
+        ("pkg/binds.py::pick", "pkg/grammar.py::upto"),
+        ("pkg/grammar.py::use", "pkg/grammar.py::range"),
+    ]
+
+def test_import_bindings_name_the_functions_a_from_import_may_bind(tmp_path):
+    write(tmp_path, BUILTIN_NAMES | {"pkg/star.py": (
+        "import pkg.grammar as g\n"
+        "from os import path\n"
+        "from pkg.grammar import *\n"
+        "from . import grammar\n"
+        "\n"
+        "def later():\n"
+        "    from pkg.grammar import range as span\n"
+    )})
+    assert import_bindings(tmp_path, "pkg/binds.py") == {"max": {"pkg/grammar.py::max"},
+                                                         "range": {"pkg/grammar.py::upto"}}
+    assert import_bindings(tmp_path, "pkg/alias.py") == {"rng": {"pkg/grammar.py::range"}}
+    # import binds modules, star imports and imports from outside the repo bind nothing here; a from-import of a
+    # submodule binds a candidate that is no node; imports inside functions count, as in module_imports.
+    assert import_bindings(tmp_path, "pkg/star.py") == {"grammar": {"pkg/__init__.py::grammar"},
+                                                        "span": {"pkg/grammar.py::range"}}
+
 def classes_with_run(names):
     return "".join(f"class {name}:\n    def run(self):\n        pass\n\n" for name in names)
 
 def test_name_resolver_ignores_node_order(tmp_path):
     write(tmp_path, RULES | {"pkg/d.py": classes_with_run(["A", "B"]) + "def main(x):\n    x.run()\n"})
     nodes, _ = index_functions(tmp_path)
-    imports = {path: module_imports(tmp_path, path) for path in {n.path for n in nodes.values()}}
+    paths = {n.path for n in nodes.values()}
+    imports = {path: module_imports(tmp_path, path) for path in paths}
+    bindings = {path: import_bindings(tmp_path, path) for path in paths}
     calls = extract_calls(tmp_path, nodes)
-    forward = NameResolver(nodes, imports)
-    backward = NameResolver(dict(reversed(nodes.items())), imports)
+    forward = NameResolver(nodes, imports, bindings)
+    backward = NameResolver(dict(reversed(nodes.items())), imports, bindings)
     for caller, sites in calls.items():
         for site in sites:
             assert forward.resolve(nodes[caller], site) == backward.resolve(nodes[caller], site)
@@ -309,7 +377,7 @@ def test_jedi_resolver_ignores_definitions_outside_the_repo(tmp_path):
     caller = nodes["m.py::join"]
     [site] = extract_calls(tmp_path, nodes)[caller.id]
     assert site == CallSite("join", 4, 19, None, True)  # an attribute call whose receiver is no plain name
-    assert NameResolver(nodes, {}).resolve(caller, site) == {"m.py::join"}
+    assert NameResolver(nodes, {}, {}).resolve(caller, site) == {"m.py::join"}
     assert JediResolver(tmp_path, nodes).resolve(caller, site) == set()
 
 def test_unknown_resolver_is_rejected():

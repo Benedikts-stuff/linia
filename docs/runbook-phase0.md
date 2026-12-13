@@ -61,8 +61,10 @@ Abschnitt 11, aus diesen Notizen.
    - Das Hilfsskript bekommt nur `PATH`, ein leeres temporäres `HOME`, `PYTHONHASHSEED=0` und
      `LITELLM_LOCAL_MODEL_COST_MAP=True`. Keine `~/.aider.conf.yml`, keine `AIDER_*`-Variable, kein Schlüssel und
      keine `.env` erreicht es; es ruft kein Modell und lädt nichts.
-   - Fehlt aider oder scheitert es, nimmt K1 für diese Aufgabe PageRank (Ruling 32). Das zeigt die Zeile
-     `K1-Quelle` von `maps` (Abschnitt 5).
+   - `maps --kind K1` fragt vor dem ersten Bau einmal Aiders Version ab und verweigert den Start (Exit-Code 1),
+     wenn aider fehlt oder nicht 0.86.2 ist (Ruling 43): `Karten K1 verweigert: aider … statt 0.86.2 …` oder
+     `Karten K1 verweigert, Aiders Version ist nicht lesbar: …`. Scheitert aider danach an einer einzelnen Aufgabe,
+     nimmt K1 für diese Aufgabe PageRank (Ruling 32). Das zeigt die Zeile `K1-Quelle` von `maps` (Abschnitt 5).
 4. **Netz.** `select` lädt SWE-Gym über `datasets` von Hugging Face, gepinnt auf die Revision
    `bb94ed9e39bbeb96a7fcbfb533b80f25a7fd59cb` (`SWE_GYM_REVISION` in `src/liniennetz/config.py`, Ruling 26;
    `freeze` hält sie fest). `select` klont außerdem die 11 Repos als Spiegel nach `cache/mirrors/`, `graphs`
@@ -246,32 +248,42 @@ Erwartet:
   liest die gepinnte SWE-Gym-Revision (Abschnitt 1).
 - `graphs`: `Vom Patch geänderte Python-Dateien, die sich parsen lassen:` mindestens 95 %; dazu
   `Bauzeit je Aufgabe: Mittel …, Maximum …` (Ziel der Spec: ein Repo in unter 60 s).
-- `check-edges` (Ruling 25) prüft zwei Repos mit je 100 zufälligen Kanten. Je Repo eine Zeile
-  `<repo> (<Aufgabe>): 100 Kanten; Jedi bestätigt …, widerspricht …, unaufgelöst …; Präzision unter aufgelösten
-  Stellen …` und darunter ein Urteil. Entschieden wird je Repo nach diesem Urteil, nicht nach der Zeile
-  `Jedi-Präzision im Mittel` (sie zeigt nur den Wert des Plans):
-  - `Namensgraph behalten: Jedi bestätigt … ≥ 0.80.` Weiter.
+- `check-edges` (Rulings 25 und 41) prüft zwei Repos mit je 100 zufälligen Kanten. Je Repo eine Zeile
+  `<repo> (<Aufgabe>): 100 Kanten; Jedi bestätigt 0.52 (52 von 100), widerspricht …, unaufgelöst …; Präzision unter
+  aufgelösten Stellen 0.85 (52 von 61)`, jeder Anteil mit seinen Zahlen, und darunter das Urteil des Repos:
+  - `Namensgraph behalten: Jedi bestätigt … ≥ 0.80.`
   - `Namensgraph behalten: Präzision unter aufgelösten Stellen … ≥ 0.80 (Jedi bestätigt …); beide Werte ins Memo.`
-    Weiter, beide Werte in die Memo-Notizen.
-  - Ein Urteil, das mit `zuerst an einem Checkout zeitlich messen, dann entscheiden.` endet: Den Jedi-Bau für einen
-    Checkout dieses Repos messen:
-    ```bash
-    TREE=cache/trees/OWNER__REPO@COMMIT   # Platzhalter: der Checkout der genannten Aufgabe, siehe ls cache/trees
-    time uv run python - "$TREE" <<'EOF'
-    import sys
-    from pathlib import Path
-    import jedi
-    from liniennetz.graph.build import build_graph
-    jedi.settings.cache_directory = str(Path("cache/jedi").resolve())  # wie die CLI: unter cache/
-    graph = build_graph(Path(sys.argv[1]), "jedi")
-    print(f"{len(graph.nodes)} Knoten, {sum(map(len, graph.edges.values()))} Kanten")
-    EOF
-    ```
-    Passt diese Zeit mal der Zahl der Checkouts (Abschnitt 1), geteilt durch die Prozesse von `--jobs`, in die
-    verfügbare Zeit, dann alle Straßennetze mit Jedi neu bauen:
-    `uv run liniennetz graphs --resolver jedi`. Die CLI sagt danach, dass `labels --force` und
-    `maps --kind … --force` folgen müssen. Sonst den Namensgraphen behalten und beide Werte in die Memo-Notizen.
-    Nach einem Jedi-Neubau `rm -rf cache/jedi`.
+    Das geht nur mit mindestens 30 aufgelösten Stellen; beide Werte kommen in die Memo-Notizen.
+  - `Zu wenig Belege: … von mindestens 30 nötigen aufgelösten Stellen. …`
+  - `Präzision unter aufgelösten Stellen … unter 0.80: …`
+
+  Danach `Jedi-Präzision im Mittel: …` (nur der Wert des Plans, kein Urteil) und als letzte Zeile das Gesamturteil.
+  **Entschieden wird nach dem Gesamturteil**; der Namensgraph bleibt nur, wenn jedes Repo ihn behält:
+  - `Gesamturteil: Namensgraph behalten (2 von 2 Repos).` Weiter.
+  - `Gesamturteil: Namensgraph nicht behalten (…; nicht in <repo>). Weiter nach dem Urteil oben.` Für jedes
+    genannte Repo nach seinem Urteil:
+    - `Zu wenig Belege: …`: die Stichprobe vergrößern, bis das Repo mindestens 30 aufgelöste Stellen hat, etwa
+      `uv run liniennetz check-edges --sample 300`, dann nach dem neuen Gesamturteil entscheiden. Bleiben es zu
+      wenige, den Jedi-Bau messen wie im nächsten Punkt.
+    - `… unter 0.80: … zuerst an einem Checkout zeitlich messen, dann entscheiden.`: Den Jedi-Bau für einen
+      Checkout dieses Repos messen:
+      ```bash
+      TREE=cache/trees/OWNER__REPO@COMMIT   # Platzhalter: der Checkout der genannten Aufgabe, siehe ls cache/trees
+      time uv run python - "$TREE" <<'EOF'
+      import sys
+      from pathlib import Path
+      import jedi
+      from liniennetz.graph.build import build_graph
+      jedi.settings.cache_directory = str(Path("cache/jedi").resolve())  # wie die CLI: unter cache/
+      graph = build_graph(Path(sys.argv[1]), "jedi")
+      print(f"{len(graph.nodes)} Knoten, {sum(map(len, graph.edges.values()))} Kanten")
+      EOF
+      ```
+      Passt diese Zeit mal der Zahl der Checkouts (Abschnitt 1), geteilt durch die Prozesse von `--jobs`, in die
+      verfügbare Zeit, dann alle Straßennetze mit Jedi neu bauen:
+      `uv run liniennetz graphs --resolver jedi`. Die CLI sagt danach, dass `labels --force` und
+      `maps --kind … --force` folgen müssen. Sonst den Namensgraphen behalten und beide Werte in die Memo-Notizen.
+      Nach einem Jedi-Neubau `rm -rf cache/jedi`.
 - `labels`: die Tabelle `Anteil schwerer Fälle je Repo`.
 - `labels --sample 20`: Bei mindestens 18 von 20 Dev-Aufgaben stimmen `Einstiege`, `Fix-Funktionen` und `Weg`
   beim Lesen von Issue und Patch. Fehler notieren; bei mehr als 2 Fehlern die Regeln in Task 5 oder 6 nachschärfen
@@ -348,8 +360,10 @@ Erwartet nach jedem `maps` (Ruling 28):
   grep '"source": "pagerank"' data/phase0/maps/K1/build.jsonl | head -n 3   # das Feld error sagt, warum
   ```
   Erwartet: `aider 0.86.2` bei fast allen Aufgaben, keine andere Aider-Version.
-- K1 einmal bauen und nach dem Freeze nie neu: Aiders Rangfolge schwankt von Lauf zu Lauf leicht in der Reihenfolge,
-  und der Freeze hasht `maps/` nicht.
+- **Alle Karten einmal vor dem Freeze bauen und danach nie neu**, auch nicht mit `--force` (Ruling 40): Aiders
+  Rangfolge schwankt von Lauf zu Lauf leicht in der Reihenfolge, und K3 hängt vom Server ab. Der Freeze hält je Split
+  (Test, Reserve A) und Kartenart einen SHA-256 der Kartendateien fest; `run` verweigert auf Test und den Reserven
+  Karten, die davon abweichen oder erst nach dem Freeze entstanden.
 - **K3 je Zeitabschnitt.** K3 wählt die Stationen einmal je Zeitabschnitt (3 je Repo). Hat eine solche Auswahl
   weniger als k Stationen, ist K3 im Nachteil, und „K4 vor K3" wird leichter erfüllt. Prüfen:
   ```bash
@@ -513,7 +527,9 @@ Befehl mit einem Serverausfall (Exit-Code 2), nach dem Neuladen derselbe Befehl:
      (Abschnitt 6); mit `--tool-protocol text`, falls die Probe das ergab (Abschnitt 3).
    - Eingefroren werden außerdem: Git-Commit, Prompt-Hash, die Hashes der Listen von Test und Reserven,
      `server_version` und `server_model_path` aus `/props`, `reasoning_effort`, der Tokenzähler
-     (`server …/v1/messages/count_tokens`), das Werkzeugprotokoll, `workers` und `swe_gym_revision`.
+     (`server …/v1/messages/count_tokens`), das Werkzeugprotokoll, `workers`, `swe_gym_revision` und je Split und
+     Kartenart ein SHA-256 der Karten von Test und Reserve A (`test_maps_K1_sha256` usw., Ruling 40). Also erst
+     einfrieren, wenn alle Karten gebaut sind (Abschnitt 5).
    - PLE-Tabelle: Deine Konfiguration nutzt Shard 2 von UD-IQ4_XS als `--ple-gguf`. Das Strata-README lädt für
      GSQ-RCO eine eigene ngram-Datei. Eingefroren wird, was die Konfiguration nutzt; die Frage gehört in die
      Memo-Notizen, falls sie noch offen ist.
@@ -527,6 +543,8 @@ Befehl mit einem Serverausfall (Exit-Code 2), nach dem Neuladen derselbe Befehl:
    - die Split-Datei hat einen anderen Hash;
    - eine Option widerspricht den eingefrorenen Werten (`--tool-protocol`, `--reasoning-effort`, `--workers`) oder
      der Tokenzähler einem anderen Endpunkt;
+   - die Karten einer Bedingung weichen von den eingefrorenen ab oder entstanden nach dem Freeze
+     (`Die Karten … von test weichen vom Freeze ab …`, `… keinen SHA-256 der Karten … von test`);
    - im Ordner liegen Protokolle eines früheren Freezes oder eines anderen Prompts, oder `--force` ist gesetzt.
 
    In den ersten beiden Fällen weder committen noch neu einfrieren, auch wenn die Meldung das sagt: Ein neuer Freeze
@@ -588,7 +606,8 @@ Erwartet: Ergebnisse für 560 Aufgaben bei K1, K3 und K4, 150 bei K0 und 280 bei
 
 **Fehler im Harness.** Nur dafür wird neu eingefroren. Zeigt sich ein Fehler im Harness, wird er behoben und
 committet, dann neu eingefroren (Abschnitt 8 mit `freeze --force`, neue Vorregistrierung committen), und alle
-Testläufe starten von vorn. Die Änderung kommt in die Memo-Notizen. `run` verweigert danach die alten Protokolle und
+Testläufe starten von vorn. Betrifft der Fehler die Karten, werden sie vor dem neuen Freeze neu gebaut
+(`maps --kind … --force`). Die Änderung kommt in die Memo-Notizen. `run` verweigert danach die alten Protokolle und
 nennt den Befehl, mit dem man ihren Ordner beiseitelegt; das gilt für `runs/test` und für jeden Reserve-Ordner, in
 dem schon Läufe liegen:
 
@@ -656,7 +675,9 @@ git add docs/g0-memo.md && git commit -m "G0-Memo"
 | `run` endet mit Exit-Code 2 ohne die Zeile `Serverausfall:` | Tippfehler in den Optionen (argparse nutzt auch Exit-Code 2) | Befehl prüfen; `rig/night.sh` hält in diesem Fall an |
 | `run` verweigert nach dem Freeze mit `Uncommittete Änderungen …` oder `… seit dem eingefrorenen Commit … geändert; neu einfrieren.` | Im Repo hat sich seit dem Freeze etwas geändert, etwa ein neues oder committetes `docs/g0-memo.md` | Nicht neu einfrieren und nicht committen: Ein neuer Freeze verwirft alle fertigen Testläufe. Die Änderung beiseitelegen (`git reset --soft …`, `git stash -u`; Abschnitt 8, Punkt 4), bis `git status --short` leer ist, dann `rig/night.sh` neu starten |
 | `run` endet mit Exit-Code 1 | Verweigerung: fehlende Eingaben, Abweichung vom Freeze, alte Protokolle | Meldung lesen; sie nennt den nächsten Schritt (bei einer Änderung im Repo nach dem Freeze gilt die Zeile darüber) |
-| `K1-Quelle` zeigt PageRank | aider fehlt, hat einen anderen Interpreter-Start oder scheitert am Checkout | Abschnitt 1, Punkt 3; Feld `error` in `data/phase0/maps/K1/build.jsonl` |
+| `maps --kind K1` verweigert mit `Karten K1 verweigert: …` | aider fehlt, hat einen anderen Interpreter-Start oder eine andere Version als 0.86.2 (Ruling 43) | Abschnitt 1, Punkt 3, dann `maps --kind K1` neu starten |
+| `K1-Quelle` zeigt PageRank | aider scheitert an einzelnen Aufgaben, etwa am Checkout | Feld `error` in `data/phase0/maps/K1/build.jsonl` |
+| `run` verweigert mit `Die Karten … weichen vom Freeze ab` oder `… keinen SHA-256 der Karten …` | Karten nach dem Freeze neu gebaut (Ruling 40) | die eingefrorenen Karten zurückholen; sonst neu einfrieren, dann starten alle Testläufe von vorn |
 
 ## 13. Ausweichweg llama.cpp
 

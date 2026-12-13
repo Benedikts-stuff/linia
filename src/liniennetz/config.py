@@ -18,6 +18,7 @@ SUMMARY_FILE_TOKENS = 6000
 SUMMARY_MAX_TOKENS = 120
 SELECTION_BATCH_TOKENS = 40_000
 AIDER_MAP_TOKENS = (3000, 6000, 12000)  # only for cross-checking K1 against aider's printed map (Ruling 23)
+AIDER_VERSION = "0.86.2"  # the aider-chat release whose ranking K1 takes (Rulings 23 and 43)
 N_BUCKETS = 3
 MIN_SURVIVAL = 0.9
 SPLIT_SIZES = {"dev": 100, "test": 560, "reserve_a": 150, "reserve_b": 150}

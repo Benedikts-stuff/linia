@@ -67,8 +67,8 @@ def nearest_fix_path(graph: CodeGraph, anchors: list[str], fixes: set[str]) -> l
     test function is never reached. Ties go by breadth-first order: anchors as given, neighbours
     sorted by id.
     """
-    if not any(fix in graph.nodes or fix in anchors for fix in fixes):
-        return None  # nothing reachable: spares searching the whole graph
+    if not any(fix in anchors or (fix in graph.nodes and not graph.nodes[fix].is_test) for fix in fixes):
+        return None  # no fix function the search can reach (none in the graph, or only tests): spares the search
     for neighbours in (graph.non_test_neighbours, partial(graph.non_test_neighbours, undirected=True)):
         if (path := _breadth_first(anchors, fixes, neighbours)) is not None:
             return path

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import random
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -17,15 +18,19 @@ if TYPE_CHECKING:
     from liniennetz.graph.build import CallSite
 
 _FUNCTION_TYPES = frozenset({"function", "property"})
+_BUILTIN_NAMES = frozenset(dir(builtins))
 
 
 class NameResolver:
     """Links a call by the called name alone: fast, but it guesses between functions of that name."""
 
-    def __init__(self, nodes: dict[str, FunctionNode], imports: dict[str, set[str]]) -> None:
-        """imports maps a file to the repo files it imports, as module_imports gives them."""
+    def __init__(self, nodes: dict[str, FunctionNode], imports: dict[str, set[str]],
+                 bindings: dict[str, dict[str, set[str]]]) -> None:
+        """imports maps a file to the repo files it imports, bindings a file to the names its from-imports bind,
+        as module_imports and import_bindings give them."""
         self._nodes = nodes
         self._imports = imports
+        self._bindings = bindings
         by_name: dict[str, list[FunctionNode]] = defaultdict(list)
         for node in nodes.values():
             by_name[node.qualname.rpartition(".")[2]].append(node)
@@ -37,8 +42,10 @@ class NameResolver:
         Rules in order: candidates are the nodes named site.name, test nodes only for a test caller,
         and for a plain-name call name(...) only module-level functions, since a bare name never
         resolves to class scope; self.name() takes the caller's own method if there is one; otherwise
-        candidates in the same file, else in imported files, else all; more than
-        AMBIGUOUS_MAX_CANDIDATES link nothing.
+        candidates in the same file, else in imported files, else all. A plain-name call of a builtin
+        name such as range(...) takes the candidate in the same file, else the functions that a
+        from-import of the caller's file binds to the name, else nothing: Python looks the name up in
+        the module before the builtins (Ruling 37). More than AMBIGUOUS_MAX_CANDIDATES link nothing.
         """
         candidates = [n for n in self._by_name.get(site.name, ())
                       if _may_call(caller, n) and (site.attribute or "." not in n.qualname)]
@@ -47,13 +54,20 @@ class NameResolver:
             own = self._nodes.get(node_id(caller.path, f"{own_class}.{site.name}"))
             if own is not None and _may_call(caller, own):
                 return {own.id}
-        imported = self._imports.get(caller.path, set())
-        chosen = ([n for n in candidates if n.path == caller.path]
-                  or [n for n in candidates if n.path in imported]
-                  or candidates)
+        same_file = [n for n in candidates if n.path == caller.path]
+        if not site.attribute and site.name in _BUILTIN_NAMES:
+            chosen = same_file or self._bound(caller, site.name)
+        else:
+            imported = self._imports.get(caller.path, set())
+            chosen = same_file or [n for n in candidates if n.path in imported] or candidates
         if len(chosen) > AMBIGUOUS_MAX_CANDIDATES:
             return set()
         return {n.id for n in chosen}
+
+    def _bound(self, caller: FunctionNode, name: str) -> list[FunctionNode]:
+        """Nodes that the from-imports of caller's file bind to name, if caller may call them."""
+        ids = self._bindings.get(caller.path, {}).get(name, ())
+        return [node for i in sorted(ids) if (node := self._nodes.get(i)) is not None and _may_call(caller, node)]
 
 
 class JediResolver:
@@ -117,15 +131,19 @@ class EdgeCheck:
         return self.confirmed + self.contradicted + self.unresolved
 
     @property
+    def resolved(self) -> int:
+        """Edges that Jedi resolves: confirmed or contradicted."""
+        return self.confirmed + self.contradicted
+
+    @property
     def precision(self) -> float:
         """The plan's Jedi precision: the confirmed share of the sample."""
         return self.confirmed / self.sample
 
     @property
     def resolved_precision(self) -> float | None:
-        """Confirmed share of the edges Jedi resolves (confirmed or contradicted); None without any."""
-        resolved = self.confirmed + self.contradicted
-        return self.confirmed / resolved if resolved else None
+        """Confirmed share of the edges Jedi resolves; None without any."""
+        return self.confirmed / self.resolved if self.resolved else None
 
 
 def jedi_edge_check(repo_root: Path, graph: CodeGraph, sample: int = 100, seed: int = 0) -> EdgeCheck:
@@ -135,7 +153,7 @@ def jedi_edge_check(repo_root: Path, graph: CodeGraph, sample: int = 100, seed: 
     it draws from none (e.g. in a Jedi graph) counts as unresolved. Raises ValueError if the sample is
     empty.
     """
-    from liniennetz.graph.build import extract_calls, module_imports  # build imports this module
+    from liniennetz.graph.build import extract_calls, name_resolver  # build imports this module
 
     edges = sorted((caller, callee) for caller, callees in graph.edges.items() for callee in callees)
     picked = sorted(random.Random(seed).sample(edges, min(sample, len(edges))))  # grouped by file
@@ -143,8 +161,7 @@ def jedi_edge_check(repo_root: Path, graph: CodeGraph, sample: int = 100, seed: 
         raise ValueError("Keine Kanten in der Stichprobe; die Jedi-Präzision ist nicht definiert.")
     callers = {caller: graph.nodes[caller] for caller, _ in picked}
     sites = extract_calls(repo_root, callers)
-    paths = {node.path for node in callers.values()}
-    names = NameResolver(graph.nodes, {path: module_imports(repo_root, path) for path in paths})
+    names = name_resolver(repo_root, graph.nodes, sorted({node.path for node in callers.values()}))
     jedi_resolver = JediResolver(repo_root, graph.nodes)
     outcomes = Counter(_edge_outcome(names, jedi_resolver, callers[caller], callee, sites.get(caller, []))
                        for caller, callee in picked)

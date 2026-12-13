@@ -71,6 +71,7 @@ from liniennetz.graph.resolve import EdgeCheck
 from liniennetz.harness import agent
 from liniennetz.harness.agent import RunResult, prompt_hash
 from liniennetz.harness.log import RunLogger
+from liniennetz.maps import aider_map, oracle
 from liniennetz.maps.aider_map import AiderRanking, RankedTag, pagerank_scores
 from liniennetz.pipeline import (Workdir, build_k3_maps, check_health, evaluate_run, k1_scores, named_sha256,
                                  read_preregistration, round_robin, sha256_file, sha256_path, write_json)
@@ -252,24 +253,36 @@ def test_run_condition_logs_the_code_version_and_the_map_hash(tmp_path, monkeypa
     assert start["map_sha256"] == hashlib.sha256(text.encode()).hexdigest()
 
 def git_repo(path, files):
-    """A git repo at path with files ({name: text}) committed; returns the commit."""
+    """A git repo at path with files ({relative path: text}) committed; returns the commit."""
     path.mkdir()
     git(path, "init", "-q")
-    for name, text in files.items():
-        (path / name).write_text(text)
+    write_files(path, files)
     return commit_all(path, "Code")
 
-def test_code_version_names_head_and_uncommitted_changes(tmp_path):
-    clean = git_repo(tmp_path / "clean", {"code.py": "x = 1\n"})
-    edited = git_repo(tmp_path / "edited", {"code.py": "x = 1\n"})
-    (tmp_path / "edited" / "code.py").write_text("x = 2\n")
-    untracked = git_repo(tmp_path / "untracked", {"code.py": "x = 1\n"})
-    (tmp_path / "untracked" / "notiz.txt").write_text("offen")
-    (tmp_path / "plain").mkdir()
-    assert pipeline.code_version(tmp_path / "clean") == {"git_commit": clean, "git_dirty": False}
-    assert pipeline.code_version(tmp_path / "edited") == {"git_commit": edited, "git_dirty": True}
-    assert pipeline.code_version(tmp_path / "untracked") == {"git_commit": untracked, "git_dirty": True}
-    assert pipeline.code_version(tmp_path / "plain") == {"git_commit": None, "git_dirty": None}
+def write_files(root, files):
+    for name, text in files.items():
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text(text)
+
+CHECKOUT = {"src/pkg/code.py": "x = 1\n", "pyproject.toml": "[project]\n", "uv.lock": "version = 1\n",
+            "docs/notiz.md": "offen\n"}
+
+@pytest.mark.parametrize("change, dirty", [
+    ({}, False),
+    ({"docs/notiz.md": "erledigt\n", "docs/memo.md": "neu\n"}, False),  # notes, as the user's docs/superpowers/
+    ({"src/pkg/code.py": "x = 2\n"}, True),
+    ({"src/pkg/new.py": "y = 1\n"}, True),  # untracked files count
+    ({"pyproject.toml": "[project]\nname = 'x'\n"}, True),
+    ({"uv.lock": "version = 2\n"}, True),
+])
+def test_code_version_names_head_and_uncommitted_changes_to_the_code(tmp_path, change, dirty):
+    # git_dirty looks only at the measurement code (src/, pyproject.toml, uv.lock), from wherever the code lies.
+    commit = git_repo(tmp_path / "repo", CHECKOUT)
+    write_files(tmp_path / "repo", change)
+    assert pipeline.code_version(tmp_path / "repo" / "src" / "pkg") == {"git_commit": commit, "git_dirty": dirty}
+
+def test_code_version_outside_a_git_checkout(tmp_path):
+    assert pipeline.code_version(tmp_path) == {"git_commit": None, "git_dirty": None}
 
 def test_code_version_is_read_once_per_process(tmp_path):
     # The code that runs is the code imported at the start, even if the checkout changes during a long run.
@@ -464,6 +477,36 @@ def test_maps_summary_counts_the_maps_without_stations(tmp_path, capsys):
                         "| K1 | 3 | 1 | 0 | 3.3 | 120 |",
                         "| K3 | 0 | 0 | – | – | – |"]
 
+def test_maps_k1_refuses_another_aider_version_before_building_any_map(tmp_path, monkeypatch, capsys):
+    # Ruling 43: another aider ranks differently, which per task would pass silently. The helper is asked once.
+    wd = workdir_with_tasks(tmp_path / "work", splits=("dev", "test", "reserve_a"))
+    for split in ("dev", "test", "reserve_a"):
+        write_json(wd.graph_file(f"{split}-1"), build_graph(FIX).to_json())
+    asked, run = [], subprocess.run
+
+    def helper_of_another_aider(command, **kwargs):
+        if command[0] != "/opt/aider/bin/python":
+            return run(command, **kwargs)
+        asked.append(command[3:])
+        return subprocess.CompletedProcess(command, 0, '{"aider_version": "0.85.1"}\n', "")
+
+    monkeypatch.setattr(aider_map, "_aider_python", lambda: "/opt/aider/bin/python")
+    monkeypatch.setattr(aider_map.subprocess, "run", helper_of_another_aider)
+    monkeypatch.setattr(cli, "_fetch_commits", lambda *args: pytest.fail("K1 began to build"))  # it would clone
+    argv = ["--work", str(wd.root), "--cache", str(tmp_path / "cache"), "maps", "--kind", "K1"]
+    assert main(argv) == 1
+    err = capsys.readouterr().err
+    assert "aider 0.85.1 statt 0.86.2" in err and asked == [["--version"]]
+    assert not (wd.root / "maps").exists() and not (tmp_path / "cache").exists()
+
+    def no_aider():
+        raise FileNotFoundError("aider ist nicht installiert (nicht im PATH).")
+
+    monkeypatch.setattr(aider_map, "_aider_python", no_aider)
+    assert main(argv) == 1
+    assert ("Aiders Version ist nicht lesbar: aider ist nicht installiert (nicht im PATH). K1 braucht aider 0.86.2"
+            in capsys.readouterr().err)
+
 def test_probe_tools_survives_server_errors_and_names_the_first(server, capsys):
     stub = server(probe=(500, {"error": {"message": "Failed to parse tool call", "type": "server_error"}}))
     assert main(["--server", stub.url, "probe-tools"]) == 0  # the real client: HTTP 500 is no ServerDown
@@ -532,28 +575,52 @@ def test_check_edges_prints_the_jedi_outcomes_and_a_verdict_per_repo(tmp_path, c
         write_json(wd.graph_file(task.instance_id), build_graph(tree).to_json())
     assert main(["--work", str(wd.root), "--cache", str(cache), "check-edges"]) == 0
     assert capsys.readouterr().out.splitlines() == [
-        "o/half (dev-half): 2 Kanten; Jedi bestätigt 0.50, widerspricht 0.00, unaufgelöst 0.50; "
-        "Präzision unter aufgelösten Stellen 1.00",
-        "  Namensgraph behalten: Präzision unter aufgelösten Stellen 1.00 ≥ 0.80 (Jedi bestätigt 0.50); "
-        "beide Werte ins Memo.",
-        "o/shop (dev-shop): 7 Kanten; Jedi bestätigt 1.00, widerspricht 0.00, unaufgelöst 0.00; "
-        "Präzision unter aufgelösten Stellen 1.00",
-        "  Namensgraph behalten: Jedi bestätigt 1.00 ≥ 0.80.",
-        "Jedi-Präzision im Mittel: 0.75 (Ziel: mindestens 0.80)",
+        "o/half (dev-half): 2 Kanten; Jedi bestätigt 0.50 (1 von 2), widerspricht 0.00 (0 von 2), unaufgelöst 0.50 "
+        "(1 von 2); Präzision unter aufgelösten Stellen 1.00 (1 von 1)",
+        f"  {THIN}1 von mindestens 30 nötigen aufgelösten Stellen. {LARGER}{TIMING}",
+        "o/shop (dev-shop): 7 Kanten; Jedi bestätigt 1.00 (7 von 7), widerspricht 0.00 (0 von 7), unaufgelöst 0.00 "
+        "(0 von 7); Präzision unter aufgelösten Stellen 1.00 (7 von 7)",
+        "  Namensgraph behalten: Jedi bestätigt 1.00 (7 von 7) ≥ 0.80.",
+        "Jedi-Präzision im Mittel: 0.75",
+        "Gesamturteil: Namensgraph nicht behalten (1 von 2 Repos; nicht in o/half). Weiter nach dem Urteil oben.",
     ]
     assert any((cache / "jedi").rglob("*.pkl"))  # Ruling 35: Jedi's parso pickles lie below --cache
+    assert main(["--work", str(wd.root), "--cache", str(cache), "check-edges", "--sample", "3"]) == 0
+    assert [line.split(";")[0] for line in capsys.readouterr().out.splitlines() if "Kanten;" in line] == [
+        "o/half (dev-half): 2 Kanten", "o/shop (dev-shop): 3 Kanten"]
 
-@pytest.mark.parametrize("check, verdict", [
-    (EdgeCheck(8, 2, 0), "Namensgraph behalten: Jedi bestätigt 0.80 ≥ 0.80."),
-    (EdgeCheck(52, 9, 39), "Namensgraph behalten: Präzision unter aufgelösten Stellen 0.85 ≥ 0.80 (Jedi bestätigt "
-                           "0.52); beide Werte ins Memo."),
-    (EdgeCheck(52, 20, 28), "Präzision unter aufgelösten Stellen 0.72 unter 0.80: `liniennetz graphs --resolver "
-                            "jedi` zuerst an einem Checkout zeitlich messen, dann entscheiden."),
-    (EdgeCheck(0, 0, 3), "Keine Stelle aufgelöst: `liniennetz graphs --resolver jedi` zuerst an einem Checkout "
-                         "zeitlich messen, dann entscheiden."),
+THIN = "Zu wenig Belege: "
+LARGER = "Größere Stichprobe ziehen (`liniennetz check-edges --sample N`) oder "
+TIMING = "`liniennetz graphs --resolver jedi` zuerst an einem Checkout zeitlich messen, dann entscheiden."
+
+@pytest.mark.parametrize("check, keep, verdict", [
+    (EdgeCheck(8, 2, 0), True, "Namensgraph behalten: Jedi bestätigt 0.80 (8 von 10) ≥ 0.80."),
+    (EdgeCheck(52, 9, 39), True, "Namensgraph behalten: Präzision unter aufgelösten Stellen 0.85 (52 von 61) ≥ 0.80 "
+                                 "(Jedi bestätigt 0.52, 52 von 100); beide Werte ins Memo."),
+    (EdgeCheck(52, 20, 28), False, f"Präzision unter aufgelösten Stellen 0.72 (52 von 72) unter 0.80: {TIMING}"),
+    # 0.7959 rounds to the target: the counts show that it lies below.
+    (EdgeCheck(39, 10, 51), False, f"Präzision unter aufgelösten Stellen 0.80 (39 von 49) unter 0.80: {TIMING}"),
+    # Ruling 41: fewer than 30 resolved edges cannot keep the name graph, however precise.
+    (EdgeCheck(29, 0, 71), False, f"{THIN}29 von mindestens 30 nötigen aufgelösten Stellen. {LARGER}{TIMING}"),
+    (EdgeCheck(1, 0, 99), False, f"{THIN}1 von mindestens 30 nötigen aufgelösten Stellen. {LARGER}{TIMING}"),
+    (EdgeCheck(30, 0, 70), True, "Namensgraph behalten: Präzision unter aufgelösten Stellen 1.00 (30 von 30) ≥ 0.80 "
+                                 "(Jedi bestätigt 0.30, 30 von 100); beide Werte ins Memo."),
+    (EdgeCheck(0, 0, 3), False, f"{THIN}0 von mindestens 30 nötigen aufgelösten Stellen. {LARGER}{TIMING}"),
 ])
-def test_check_edges_verdict_follows_ruling_25(check, verdict):
-    assert cli._edge_verdict(check) == verdict
+def test_check_edges_verdict_follows_rulings_25_and_41(check, keep, verdict):
+    assert cli._edge_verdict(check) == (keep, verdict)
+    assert "0.80 unter 0.80" not in verdict
+
+@pytest.mark.parametrize("kept, verdict", [
+    ({"o/a": True, "o/b": True}, "Gesamturteil: Namensgraph behalten (2 von 2 Repos)."),
+    ({"o/a": True, "o/b": False}, "Gesamturteil: Namensgraph nicht behalten (1 von 2 Repos; nicht in o/b). "
+                                  "Weiter nach dem Urteil oben."),
+    ({"o/a": False, "o/b": False}, "Gesamturteil: Namensgraph nicht behalten (0 von 2 Repos; nicht in o/a, o/b). "
+                                   "Weiter nach den Urteilen oben."),
+])
+def test_check_edges_keeps_the_name_graph_only_if_every_repo_keeps_it(kept, verdict):
+    # Ruling 41: one overall verdict ends the output, and runbook Step 4 decides by it.
+    assert cli._overall_edge_verdict(kept) == verdict
 
 def test_jedi_cache_goes_below_the_cache_dir(tmp_path):
     # Ruling 35: a Jedi rebuild leaves tens of GB of parso pickles; they belong below --cache, not in the user's cache.
@@ -666,6 +733,39 @@ def test_freeze_writes_the_preregistration(frozen):
         "tool_protocol": "native", "reasoning_effort": "off", "token_counter": f"server {frozen['stub'].url}/tokenize",
         "primary": "all", "workers": "1", "swe_gym_revision": "bb94ed9e39bbeb96a7fcbfb533b80f25a7fd59cb"}
     assert "## Entscheidungsregel G0" in wd.preregistration_file.read_text()
+
+def write_k4_map(wd, iid, scores=SCORES):
+    g = wd.graph(iid)
+    write_json(wd.map_file("K4", iid), {**build_map("K4", scores, g, words, budget=10_000).to_json(), "tokens": 0})
+
+def test_freeze_hashes_the_maps_and_run_refuses_maps_changed_after_it(tmp_path, monkeypatch, server, capsys):
+    # Ruling 40: maps are built once before the freeze. Rebuilt after it, they would change what test and the
+    # reserves measure (aider's order varies between runs, K3 depends on the server), so run refuses them there.
+    setup = freezable(tmp_path, monkeypatch, server)
+    wd, url = setup["wd"], setup["stub"].url
+    g = build_graph(FIX)
+    write_json(wd.graph_file("dev-1"), g.to_json())
+    write_json(wd.labels_file("dev-1"), label_task("dev-1", "o/shop", ISSUE, FIXES, g).to_json())
+    for iid in ("dev-1", "test-1"):
+        write_k4_map(wd, iid)
+    assert main(setup["args"]) == 0
+    entries = read_preregistration(wd.preregistration_file)
+    listing = f"maps/K4/test-1.json  {sha256_file(wd.map_file('K4', 'test-1'))}\n"  # the path is part of the hash
+    assert entries["test_maps_K4_sha256"] == hashlib.sha256(listing.encode()).hexdigest()
+    assert [key for key in entries if "_maps_" in key] == ["test_maps_K4_sha256"]  # dev is not frozen
+    run_test = ["--work", "work", "--server", url, "run", "--split", "test", "--condition", "K4"]
+    assert main(run_test) == 0 and setup["stub"].chats == 1
+    write_k4_map(wd, "test-1", {"shop/repo.py::save_order": 1.0})  # rebuilt after the freeze
+    capsys.readouterr()
+    assert main(run_test) == 1
+    err = capsys.readouterr().err
+    assert "Karten K4 von test" in err and "einmal vor dem Freeze" in err and entries["test_maps_K4_sha256"] in err
+    write_json(wd.map_file("K1", "test-1"), json.loads(wd.map_file("K4", "test-1").read_text()) | {"kind": "K1"})
+    assert main([*run_test[:-1], "K1"]) == 1  # built after the freeze: no frozen hash at all
+    assert "keinen SHA-256 der Karten K1 von test" in capsys.readouterr().err
+    write_k4_map(wd, "dev-1", {"shop/repo.py::save_order": 1.0})  # dev is tuned freely
+    assert main(["--work", "work", "--server", url, "run", "--split", "dev", "--condition", "K4"]) == 0
+    assert setup["stub"].chats == 2
 
 def test_freeze_refuses_a_dirty_tree_and_does_not_overwrite(frozen, capsys):
     capsys.readouterr()
@@ -815,6 +915,7 @@ def test_runbook_commands_on_the_fixture_repo(tmp_path, monkeypatch, server, cap
     def no_aider(root):
         raise RuntimeError("aider fehlt")
     monkeypatch.setattr(pipeline, "run_aider_ranking", no_aider)  # in this process: --jobs 1 below
+    monkeypatch.setattr(cli, "aider_version", lambda: "0.86.2")  # the check before K1 (Ruling 43) passes
     stub, wd = server(), Workdir(tmp_path / "work")
 
     def run(*args):
@@ -880,3 +981,18 @@ def test_coverage_gives_the_share_of_tasks_and_of_fix_functions(tmp_path, server
     assert main(argv) == 0
     out = capsys.readouterr().out
     assert out.startswith("Abdeckung liegt schon vor") and "| K4 | 4 | 3 | 75.0 | – | – | – |" in out
+
+def test_coverage_of_a_task_searches_the_ball_of_each_fix_function_once(tmp_path, monkeypatch):
+    # A ball depends only on the graph and the fix function, not on the map: one search per fix function and task.
+    wd, task, g = Workdir(tmp_path / "work"), Task("dev-1", "o/shop", "c" * 40, ISSUE, ""), build_graph(FIX)
+    fixes = {"shop/service.py::OrderService.place", "shop/pricing.py::apply_discount"}
+    write_json(wd.graph_file("dev-1"), g.to_json())
+    write_json(wd.labels_file("dev-1"), label_task("dev-1", "o/shop", ISSUE, fixes, g).to_json())
+    pipeline.write_jsonl(wd.pool_labels_file("dev-1"), [])
+    for kind, station in (("K1", "shop/api.py::create_order"), ("K4", "shop/pricing.py::compute_total")):
+        write_json(wd.map_file(kind, "dev-1"), build_map(kind, {station: 1.0}, g, words).to_json())
+    searched, ball = [], oracle._ball
+    monkeypatch.setattr(oracle, "_ball", lambda graph, fix, radius: searched.append(fix) or ball(graph, fix, radius))
+    rows = pipeline.coverage_of_task(task, wd, words, earlier=set())
+    assert sorted(searched) == sorted(fixes)
+    assert {kind: row["covered_fixes"] for kind, row in rows.items()} == {"K1": 1, "K4": 2, "K4-Vergangenheit": 0}

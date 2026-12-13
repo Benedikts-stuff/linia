@@ -50,6 +50,7 @@ def test_antworte_ends_the_run():
 # Beyond the plan's tests: the position rules (ties, depth, staying put), the controller rulings
 # (robust arguments, the search timeout, a missing ripgrep), and the formats and limits of each tool.
 
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
@@ -70,10 +71,11 @@ needs_rg = pytest.mark.skipif(shutil.which("rg") is None, reason="ripgrep fehlt"
 def nid(name):
     return f"m.py::{name}"
 
-def tracker_of(calls, stations):
-    """Tracker on functions in m.py; calls maps a caller to its callees, stations a sid to a function."""
+def tracker_of(calls, stations, tests=()):
+    """Tracker on functions in m.py; calls maps a caller to its callees, stations a sid to a function, and the
+    functions named in tests are test functions."""
     all_names = sorted({*stations.values(), *calls, *(c for callees in calls.values() for c in callees)})
-    nodes = {nid(n): FunctionNode(nid(n), "m.py", n, i, i, False) for i, n in enumerate(all_names, start=1)}
+    nodes = {nid(n): FunctionNode(nid(n), "m.py", n, i, i, n in tests) for i, n in enumerate(all_names, start=1)}
     g = CodeGraph(nodes, {nid(caller): {nid(c) for c in callees} for caller, callees in calls.items()})
     return PositionTracker(g, StationMap("K4", [Station(s, nid(n), 1.0) for s, n in stations.items()], []))
 
@@ -124,6 +126,15 @@ def test_position_snaps_at_most_position_snap_depth_edges_far():
     assert t.line() == NOWHERE
     t.visit_node(nid("n0"))
     assert t.line() == "Du bist hier: S1 s1 [m.py] · zuvor: –"
+
+def test_position_never_snaps_through_a_test_function():
+    # Ruling 44: test_x calls the current function x and the station s, but a path through a test is no way through
+    # the code, so x snaps nowhere; a test function that is itself the start snaps to the stations it calls.
+    t = tracker_of({"test_x": ["x", "s"]}, {"S1": "s"}, tests={"test_x"})
+    t.visit_node(nid("x"))
+    assert t.line() == NOWHERE
+    t.visit_node(nid("test_x"))
+    assert t.line() == "Du bist hier: S1 s [m.py] · zuvor: –"
 
 def test_position_stays_outside_functions_and_on_the_same_station():
     box = make_box()
@@ -283,6 +294,36 @@ def failing_jedi_project(finds, error):
             yield from finds
             raise error
     return Project
+
+def test_jedi_searches_and_the_cache_clearing_of_a_new_toolbox_take_turns(monkeypatch):
+    # With run --workers > 1, a task that starts must not empty parso's cache while the Jedi search of another
+    # thread parses: parso iterates over that cache. One lock serves both.
+    searching, release = threading.Event(), threading.Event()
+
+    class SlowProject:
+        def __init__(self, path):
+            pass
+
+        def search(self, string):
+            searching.set()
+            release.wait(10)
+            yield JEDI_IN_REPO
+
+    g = build_graph(FIX)
+    box = Toolbox(FIX, g, None, None)
+    monkeypatch.setattr(tools.jedi, "Project", SlowProject)
+    results = []
+    search = threading.Thread(target=lambda: results.append(springe(box, "OrderService")))
+    search.start()
+    assert searching.wait(10)
+    starting = threading.Thread(target=Toolbox, args=(FIX, g, None, None))
+    starting.start()
+    starting.join(0.2)
+    waited = starting.is_alive()  # its cache clearing waits until the search is over
+    release.set()
+    search.join(10)
+    starting.join(10)
+    assert waited and results == [("Fundstellen von OrderService:\nshop/service.py:4 class OrderService", False)]
 
 @pytest.mark.parametrize("finds", [[], [JEDI_OUT_OF_REPO]])
 @pytest.mark.parametrize("error, text", [(KeyError("OrderService"), "'OrderService'"),  # as for a relative root

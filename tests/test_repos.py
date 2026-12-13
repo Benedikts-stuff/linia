@@ -120,11 +120,51 @@ def test_show_file_raises_for_a_git_failure_other_than_an_absent_path(tmp_path):
     assert f"{first}:a.py" in str(info.value)
     assert show_file(url, first, "missing.py", cache) is None  # the commit and its tree are fine
 
-def test_absent_path_is_none_in_any_language_of_git(tmp_path, monkeypatch):
-    # In a German locale git says "Pfad 'x' existiert nicht in"; show_file must still see an absent path.
-    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+def test_show_file_raises_when_a_tree_of_the_commit_is_missing(tmp_path):
+    # Ruling 39: git show says "does not exist in" also for a file whose tree is missing from the mirror, as after a
+    # fetch cut off mid-transfer. git ls-tree decides: it cannot read the tree, so nothing is known about the path.
     url, first = make_repo(tmp_path)
-    assert show_file(url, first, "missing.py", tmp_path / "cache") is None
+    cache = tmp_path / "cache"
+    mirror = cache / "mirrors" / f"{tmp_path.name}__src.git"
+    subprocess.run(["git", "clone", "-q", "--bare", str(tmp_path / "src"), str(mirror)], check=True,
+                   capture_output=True)  # loose objects, as in the test above
+    tree = git_in(mirror, "rev-parse", f"{first}^{{tree}}")
+    (mirror / "objects" / tree[:2] / tree[2:]).unlink()  # hard-linked to the object in src, which stays intact
+    for path in ("a.py", "missing.py"):
+        with pytest.raises(RuntimeError, match="not a tree object") as info:
+            show_file(url, first, path, cache)
+        assert f"{first}:{path}" in str(info.value) and "does not exist in" in str(info.value)
+
+def test_a_fetch_that_fails_after_the_commit_arrived_is_not_pinned(tmp_path, monkeypatch):
+    # Ruling 39: a fetch cut off mid-transfer keeps the commit object without its trees. Such a fetch fails, its commit
+    # is never pinned, and the next call fetches it anew instead of taking the half for the commit.
+    url, first = make_repo(tmp_path)
+    cache, src = tmp_path / "cache", tmp_path / "src"
+    mirror = cache / "mirrors" / f"{tmp_path.name}__src.git"
+    assert read_a(url, first, cache) == "x = 1\n"  # clones the mirror
+    (src / "a.py").write_text("x = 3\n")
+    git_in(src, "commit", "-qam", "three")
+    third = git_in(src, "rev-parse", "HEAD")
+    run = subprocess.run
+
+    def fetch_cut_off_after_the_commit(cmd, **kwargs):
+        if "fetch" not in cmd:
+            return run(cmd, **kwargs)
+        body = run(["git", "-C", str(src), "cat-file", "commit", third], capture_output=True, check=True).stdout
+        run(["git", "--git-dir", str(mirror), "hash-object", "-w", "-t", "commit", "--stdin"], input=body,
+            capture_output=True, check=True)  # the commit arrived, its tree and blob did not
+        return subprocess.CompletedProcess(cmd, 128, b"", b"fatal: early EOF\nfatal: unpack-objects failed\n")
+
+    with monkeypatch.context() as m:
+        m.setattr(subprocess, "run", fetch_cut_off_after_the_commit)
+        for call in (read_a, checkout, commit_time):
+            with pytest.raises(RuntimeError, match="early EOF") as info:
+                call(url, third, cache)
+            assert third in str(info.value)
+    assert git_in(mirror, "for-each-ref", "refs/liniennetz") == ""
+    assert read_a(url, third, cache) == "x = 3\n"  # fetched anew and pinned
+    assert git_in(mirror, "rev-parse", f"refs/liniennetz/{third}") == third
+    assert not list(cache.glob("trees/*"))
 
 def test_killed_mirror_clone_is_redone(tmp_path, monkeypatch):
     url, first = make_repo(tmp_path)

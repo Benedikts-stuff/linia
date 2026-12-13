@@ -8,8 +8,8 @@ from liniennetz.config import CI_LEVEL, G0_FULL, G0_HARD, G0_REDUCED, G0_STOP
 from liniennetz.eval.stats import paired_bootstrap
 
 _INTERVAL = f"{round(CI_LEVEL * 100)}-%-Intervall"
-_LLM_AHEAD = "LLM-Karte vorn: Mischform prüfen"
-_LLM_TIED = "K4 nicht vor K3: Mischform prüfen"  # a tie blocks weiter too (Ruling 29)
+_LLM_AHEAD = "LLM-Karte vorn: Mischform prüfen"  # under every verdict: it names the first fallback path
+_LLM_TIED = "K4 nicht vor K3: Mischform prüfen"  # a tie blocks weiter too (Ruling 29); only if K4 beats K1 (Ruling 42)
 
 
 @dataclass(frozen=True)
@@ -18,7 +18,8 @@ class G0Result:
 
     Differences are in percentage points: K4 − K1 on all tasks (diff_all) and on the hard ones (diff_hard),
     each with the bounds of its paired CI_LEVEL interval, and K4 − K3 on all tasks (diff_vs_llm). reason names
-    the criterion that decided and, if K4 is not ahead of K3 (LLM map ahead or a tie), asks for the Mischform check.
+    the criterion that decided and asks for the Mischform check if the LLM map is ahead of K4, or if it ties with
+    K4 while K4 beats K1.
     """
 
     verdict: str
@@ -66,7 +67,7 @@ def g0_decision(k4: list[bool], k1: list[bool], k3: list[bool], hard: list[bool]
         reason = "kein Kriterium für weiter, weiter-angepasst oder stopp erfüllt"
     if diff_vs_llm < 0:
         reason = f"{reason}; {_LLM_AHEAD}"
-    elif diff_vs_llm == 0:
+    elif diff_vs_llm == 0 and diff_all > 0:
         reason = f"{reason}; {_LLM_TIED}"
     return G0Result(verdict, diff_all, ci_all, diff_hard, ci_hard, diff_vs_llm, reason)
 

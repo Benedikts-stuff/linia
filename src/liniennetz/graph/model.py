@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
 from functools import cached_property
 from typing import Any
@@ -10,6 +11,11 @@ from typing import Any
 
 def node_id(path: str, qualname: str) -> str:
     return f"{path}::{qualname}"
+
+
+def innermost(nodes: Iterable[FunctionNode]) -> FunctionNode | None:
+    """The innermost of nodes whose lines all include one line: the latest start, then the earliest end."""
+    return max(nodes, key=lambda n: (n.start_line, -n.end_line), default=None)
 
 
 @dataclass(frozen=True)
@@ -60,8 +66,7 @@ class CodeGraph:
 
     def node_at(self, path: str, line: int) -> FunctionNode | None:
         """Innermost node of path whose lines include line."""
-        hits = [n for n in self._nodes_by_path.get(path, ()) if n.start_line <= line <= n.end_line]
-        return max(hits, key=lambda n: (n.start_line, -n.end_line), default=None)
+        return innermost(n for n in self._nodes_by_path.get(path, ()) if n.start_line <= line <= n.end_line)
 
     def by_name(self, name: str) -> list[str]:
         """Sorted ids whose qualname is name or ends with "." + name."""

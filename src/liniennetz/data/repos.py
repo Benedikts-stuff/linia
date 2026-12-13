@@ -16,7 +16,6 @@ from contextlib import contextmanager
 from pathlib import Path
 
 _MARKER = ".liniennetz-ok"
-_ABSENT_PATH = ("does not exist in", "exists on disk, but not in")  # git show of a path absent at the commit
 
 
 class CommitNotFound(LookupError):
@@ -52,15 +51,21 @@ def checkout(repo_url: str, commit: str, cache_dir: Path) -> Path:
 def show_file(repo_url: str, commit: str, path: str, cache_dir: Path) -> str | None:
     """Text of path at commit; None only if path is absent at commit or the file is not UTF-8.
 
-    Raises CommitNotFound and RuntimeError like checkout, and RuntimeError for any other failure of git show (such
-    as a corrupt object), so a failure never looks like a file that is not there.
+    Raises CommitNotFound and RuntimeError like checkout, and RuntimeError for any other failure of git show, so a
+    failure never looks like a file that is not there. git show's message cannot tell (Ruling 39): it says "does
+    not exist in" also when a tree on the path is missing from the mirror. So git ls-tree decides: it must read
+    the commit's trees and list no such path; it fails if it cannot read them, and lists the path if, say, its
+    object is corrupt.
     """
     mirror = _mirror_with(repo_url, commit, cache_dir)
     result = _run_git("--git-dir", mirror, "show", f"{commit}:{path}")
     if result.returncode != 0:
-        if any(text in _stderr(result) for text in _ABSENT_PATH):
+        listed = _run_git("--git-dir", mirror, "ls-tree", commit, "--", path)
+        if listed.returncode == 0 and not listed.stdout.strip():
             return None
-        raise RuntimeError(f"git show {commit}:{path} in {mirror} fehlgeschlagen: {_stderr(result)}")
+        found = _stderr(listed) or listed.stdout.decode(errors="replace").strip()
+        raise RuntimeError(f"git show {commit}:{path} in {mirror} fehlgeschlagen: {_stderr(result)}; "
+                           f"git ls-tree (Exit-Code {listed.returncode}): {found}")
     try:
         return result.stdout.decode("utf-8")
     except UnicodeDecodeError:
@@ -80,27 +85,41 @@ def _slug(repo_url: str) -> str:
 
 
 def _mirror_with(repo_url: str, commit: str, cache_dir: Path) -> Path:
-    """Bare mirror of repo_url that holds commit; a commit missing from it is fetched once.
-
-    If the fetch does not bring the commit, git ls-remote probes the remote: CommitNotFound if it answers,
-    RuntimeError if it is out of reach too (network, rights), since then nothing is known about the commit.
-    """
+    """Bare mirror of repo_url that holds commit; a commit missing from it is fetched (_fetch)."""
     mirror = cache_dir / "mirrors" / f"{_slug(repo_url)}.git"
     with _locked(cache_dir, mirror.name):
         if not mirror.exists():
             _clone_bare(repo_url, mirror)
         if not _has_commit(mirror, commit):
-            fetch = _run_git("--git-dir", mirror, "fetch", "origin", commit)
-            if not _has_commit(mirror, commit):
-                probe = _run_git("--git-dir", mirror, "ls-remote", "origin", "HEAD")
-                if probe.returncode != 0:
-                    raise RuntimeError(f"Remote {repo_url} nicht erreichbar, Commit {commit} fehlt im Spiegel: "
-                                       f"git fetch: {_stderr(fetch)}; git ls-remote: {_stderr(probe)}")
-                raise CommitNotFound(f"Commit {commit} nicht in {repo_url} gefunden, "
-                                     f"auch nicht per git fetch: {_stderr(fetch)}")
-            # Outside all branches and tags: pin it, or gc may prune it.
-            _git("--git-dir", mirror, "update-ref", f"refs/liniennetz/{commit}", commit)
+            _fetch(repo_url, mirror, commit)
     return mirror
+
+
+def _fetch(repo_url: str, mirror: Path, commit: str) -> None:
+    """Fetches commit into mirror and pins it, or raises.
+
+    A fetch that exits non-zero fails even if the commit object arrived (Ruling 39): cut off mid-transfer, git keeps
+    the commit without its trees. Such a commit is never pinned, and its loose object goes again, so that the next
+    call fetches anew instead of taking it for the commit. Without the commit, git ls-remote probes the remote:
+    CommitNotFound if it answers, RuntimeError if it is out of reach too (network, rights), since then nothing is
+    known about the commit.
+    """
+    fetch = _run_git("--git-dir", mirror, "fetch", "origin", commit)
+    arrived = _has_commit(mirror, commit)
+    if fetch.returncode == 0 and arrived:
+        # Outside all branches and tags: pin it, or gc may prune it.
+        _git("--git-dir", mirror, "update-ref", f"refs/liniennetz/{commit}", commit)
+        return
+    if arrived:
+        (mirror / "objects" / commit[:2] / commit[2:]).unlink(missing_ok=True)
+        raise RuntimeError(f"git fetch origin {commit} in {mirror} fehlgeschlagen (Exit-Code {fetch.returncode}); "
+                           f"der Commit kam vielleicht unvollständig an und ist verworfen, ein neuer Start holt ihn "
+                           f"neu: {_stderr(fetch)}")
+    probe = _run_git("--git-dir", mirror, "ls-remote", "origin", "HEAD")
+    if probe.returncode != 0:
+        raise RuntimeError(f"Remote {repo_url} nicht erreichbar, Commit {commit} fehlt im Spiegel: "
+                           f"git fetch: {_stderr(fetch)}; git ls-remote: {_stderr(probe)}")
+    raise CommitNotFound(f"Commit {commit} nicht in {repo_url} gefunden, auch nicht per git fetch: {_stderr(fetch)}")
 
 
 def _clone_bare(repo_url: str, mirror: Path) -> None:
@@ -130,7 +149,7 @@ def _locked(cache_dir: Path, name: str) -> Iterator[None]:
 
 def _run_git(*args: str | Path) -> subprocess.CompletedProcess[bytes]:
     # GIT_TERMINAL_PROMPT=0: fail instead of waiting for a password (e.g. a repo that is gone).
-    # LC_ALL=C: messages in English, whatever the user's locale, since show_file reads them (_ABSENT_PATH).
+    # LC_ALL=C: git's messages in the errors raised here are in English, whatever the user's locale.
     env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
     return subprocess.run(["git", *map(str, args)], capture_output=True, env=env)
 

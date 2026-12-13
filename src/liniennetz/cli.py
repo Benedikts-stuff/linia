@@ -27,8 +27,8 @@ from urllib.parse import urlsplit
 
 import jedi
 
-from liniennetz.config import (CONDITIONS, K0_SUBSAMPLE, K4S_SUBSAMPLE, MAX_FIX_FUNCTIONS, SEED, SPLIT_SIZES,
-                               SWE_GYM_REVISION)
+from liniennetz.config import (AIDER_VERSION, CONDITIONS, K0_SUBSAMPLE, K4S_SUBSAMPLE, MAX_FIX_FUNCTIONS, SEED,
+                               SPLIT_SIZES, SWE_GYM_REVISION)
 from liniennetz.data.repos import CommitNotFound, checkout, commit_time, github_url
 from liniennetz.data.select import Selection, select_tasks, subsample, write_selection
 from liniennetz.data.tasks import Task, load_swe_gym, load_tasks_jsonl, save_tasks_jsonl
@@ -38,10 +38,11 @@ from liniennetz.graph.resolve import EdgeCheck, jedi_edge_check
 from liniennetz.harness.agent import prompt_hash, system_prompt
 from liniennetz.harness.llm import ServerDown, engine_marker, llama_token_counter
 from liniennetz.harness.log import RunLogger
+from liniennetz.maps.aider_map import aider_version
 from liniennetz.pipeline import (MAP_KINDS, PAST_MAP, Meter, Workdir, agreement, append_jsonl,
                                  build_k3_maps, build_map_file, build_task_graph, check_health, coverage_of_task,
                                  evaluate_run, label_target, load_context, logged_prompt, logged_result, make_client,
-                                 named_sha256, preregistration_text, probe_tools, read_json, read_jsonl,
+                                 maps_sha256, named_sha256, preregistration_text, probe_tools, read_json, read_jsonl,
                                  read_preregistration, round_robin, run_condition, server_props, sha256_file,
                                  sha256_path, stale_logs, task_fixes, write_json, write_jsonl)
 
@@ -55,6 +56,7 @@ _BLOCK = 10  # tasks per block of run, so that partial results stay paired
 _COUNT_PROBE = "Liniennetz"  # counted once to find the counter's endpoint
 _EDGE_SAMPLE = 100
 _MIN_JEDI_PRECISION = 0.80  # runbook Step 4 and Ruling 25
+_MIN_RESOLVED_EDGES = 30  # fewer cannot keep the name graph by the precision among resolved edges (Ruling 41)
 _PROBE_MIN_VALID = 19
 _ISSUE_LINES, _PATCH_LINES = 15, 60
 # Common options may come before or after the command; parse_args leaves out those not given (SUPPRESS).
@@ -169,7 +171,10 @@ def cmd_labels(args: argparse.Namespace) -> int:
 
 
 def cmd_maps(args: argparse.Namespace) -> int:
-    """Maps of one kind for dev, test and reserve A; then station counts and tokens of all kinds."""
+    """Maps of one kind for dev, test and reserve A; then station counts and tokens of all kinds.
+
+    K1 first checks, once, that the aider on PATH is AIDER_VERSION (Ruling 43).
+    """
     wd = Workdir(args.work)
     tasks = _split_tasks(wd, _MAPPED_SPLITS)
     _require(wd.graph_file, tasks, "Straßennetze", "liniennetz graphs")
@@ -180,7 +185,8 @@ def cmd_maps(args: argparse.Namespace) -> int:
         built = build_k3_maps(tasks, wd, args.cache, llm, llama_token_counter(args.server), args.force)
     else:
         todo = [task for task in tasks if args.force or not wd.map_file(args.kind, task.instance_id).exists()]
-        if args.kind == "K1":
+        if args.kind == "K1" and todo:
+            _require_aider()
             _fetch_commits(todo, args.cache)
         jobs = [(args.kind, task, wd, args.cache, args.server) for task in todo]
         _each(build_map_file, jobs, args.jobs, f"maps {args.kind}", args.cache)
@@ -217,28 +223,32 @@ def cmd_coverage(args: argparse.Namespace) -> int:
 
 
 def cmd_check_edges(args: argparse.Namespace) -> int:
-    """Jedi's check of the name graph on 100 edges each of two repos (drawn with the seed), first dev task each.
+    """Jedi's check of the name graph on --sample edges (100) each of two repos (seeded), first dev task each.
 
     Per repo the shares of the edges that Jedi confirms (the plan's Jedi precision), contradicts or cannot resolve, the
-    precision among the resolved ones, and the verdict of Ruling 25 (_edge_verdict).
+    precision among the resolved ones, each with its counts, and the verdict of Rulings 25 and 41 (_edge_verdict);
+    then the plan's mean and the overall verdict, by which runbook Step 4 decides (_overall_edge_verdict).
     """
     wd = Workdir(args.work)
     dev = _split_tasks(wd, ("dev",))
     repos = sorted({task.repo for task in dev})
-    shares = []
+    shares, kept = [], {}
     for repo in sorted(random.Random(SEED).sample(repos, min(2, len(repos)))):
         task = min((task for task in dev if task.repo == repo), key=lambda task: task.instance_id)
         _require(wd.graph_file, [task], "Straßennetze", "liniennetz graphs")
         root = checkout(github_url(repo), task.base_commit, args.cache)
-        check = jedi_edge_check(root, wd.graph(task.instance_id), sample=_EDGE_SAMPLE)
-        contradicted, unresolved = check.contradicted / check.sample, check.unresolved / check.sample
-        print(f"{repo} ({task.instance_id}): {check.sample} Kanten; Jedi bestätigt {check.precision:.2f}, "
-              f"widerspricht {contradicted:.2f}, unaufgelöst {unresolved:.2f}; "
-              f"Präzision unter aufgelösten Stellen {_share(check.resolved_precision)}")
-        print(f"  {_edge_verdict(check)}")
+        check = jedi_edge_check(root, wd.graph(task.instance_id), sample=args.sample)
+        print(f"{repo} ({task.instance_id}): {check.sample} Kanten; "
+              f"Jedi bestätigt {_counted(check.confirmed, check.sample)}, "
+              f"widerspricht {_counted(check.contradicted, check.sample)}, "
+              f"unaufgelöst {_counted(check.unresolved, check.sample)}; "
+              f"Präzision unter aufgelösten Stellen {_counted(check.confirmed, check.resolved)}")
+        kept[repo], verdict = _edge_verdict(check)
+        print(f"  {verdict}")
         shares.append(check.precision)
     if shares:
-        print(f"Jedi-Präzision im Mittel: {mean(shares):.2f} (Ziel: mindestens {_MIN_JEDI_PRECISION:.2f})")
+        print(f"Jedi-Präzision im Mittel: {mean(shares):.2f}")
+        print(_overall_edge_verdict(kept))
     return 0
 
 
@@ -279,7 +289,8 @@ def cmd_check_determinism(args: argparse.Namespace) -> int:
 
 
 def cmd_freeze(args: argparse.Namespace) -> int:
-    """Preregistration with the hashes and settings that the test runs must keep."""
+    """Preregistration with the hashes and settings that the test runs must keep, the maps of test and the reserves
+    included (Ruling 40)."""
     wd = Workdir(args.work)
     path = wd.preregistration_file
     if path.exists() and not args.force:
@@ -301,7 +312,7 @@ def cmd_freeze(args: argparse.Namespace) -> int:
             "model_sha256": named_sha256(args.gguf), "server_version": str(props.get("build_info") or "unbekannt"),
             "server_cmd": args.server_cmd, "tool_protocol": _protocol(args), "reasoning_effort": _effort_name(args),
             "token_counter": f"server {count.endpoint}", "primary": args.primary, "workers": str(args.workers),
-            "swe_gym_revision": SWE_GYM_REVISION}
+            "swe_gym_revision": SWE_GYM_REVISION, **_maps_entries(wd)}
     if props.get("model_path"):
         meta["server_model_path"] = str(props["model_path"])
     if args.engine_config:
@@ -322,7 +333,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     --force deletes the logs of the chosen tasks and conditions first (after a change that the prompt hash does not
     show, such as one of the harness or the map format). On test and the reserves a finished run is never repeated:
     run refuses --force, logs of another prompt, and logs of an earlier freeze (_require_own_runs); after a new freeze
-    all runs start over in a fresh folder.
+    all runs start over in a fresh folder. There run also refuses maps other than the frozen ones (Ruling 40).
     """
     wd = Workdir(args.work)
     tasks = _split_tasks(wd, (args.split,))
@@ -338,6 +349,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     ordered = ordered if args.limit is None else ordered[: args.limit]
     chosen = {c: [task for task in ordered if task.instance_id in members[c]] for c in conditions}
     _require_inputs(wd, chosen)
+    if frozen is not None:
+        _require_frozen_maps(wd, frozen, args.split, conditions)
     logs = [wd.runs(args.split) / c / f"{task.instance_id}.jsonl" for c in conditions for task in chosen[c]]
     _prepare_logs(wd, args.split, logs, args.force)
     check_health(args.server)
@@ -450,7 +463,9 @@ def _parser() -> argparse.ArgumentParser:
     maps = command("maps", cmd_maps, "Karten einer Art für Dev, Test und Reserve A bauen", force=True)
     maps.add_argument("--kind", choices=MAP_KINDS, required=True)
     command("coverage", cmd_coverage, "Offline-Vortest: Abdeckung der Fix-Funktionen durch die Karten", force=True)
-    command("check-edges", cmd_check_edges, "Jedi-Präzision der Kanten in zwei Repos")
+    edges = command("check-edges", cmd_check_edges, "Jedi-Präzision der Kanten in zwei Repos")
+    edges.add_argument("--sample", type=int, default=_EDGE_SAMPLE, metavar="N",
+                       help=f"Kanten je Repo (Standard: {_EDGE_SAMPLE})")
     command("probe-tools", cmd_probe_tools, "Werkzeug-Probe gegen den Server, mit Tokens pro Sekunde")
     determinism = command("check-determinism", cmd_check_determinism,
                           "K0 zweimal auf Dev-Aufgaben laufen lassen und vergleichen", force=True)
@@ -529,7 +544,8 @@ def _guard(args: argparse.Namespace, wd: Workdir, split: str) -> dict[str, str]:
     """Entries of the preregistration; Refused if it is missing or anything differs from the freeze.
 
     Checked: the split file's SHA-256, options given against their frozen values, uncommitted changes, and files
-    changed since the frozen commit outside the work directory. The token counter is checked once the server is up.
+    changed since the frozen commit outside the work directory. The maps are checked once the inputs are there
+    (_require_frozen_maps), the token counter once the server is up.
     """
     if not wd.preregistration_file.exists():
         raise Refused(f"Keine Vorregistrierung ({wd.preregistration_file}): {split} läuft erst nach "
@@ -547,6 +563,32 @@ def _guard(args: argparse.Namespace, wd: Workdir, split: str) -> dict[str, str]:
     _require_clean(top)
     _require_unchanged(top, _frozen(frozen, "git_commit"), wd.root)
     return frozen
+
+
+def _maps_entries(wd: Workdir) -> dict[str, str]:
+    """Preregistration entries with the maps_sha256 of each kind of map that test and the reserves have (Ruling 40)."""
+    return {_maps_key(split, kind): digest for split in _FROZEN_SPLITS for kind in MAP_KINDS
+            if (digest := maps_sha256(wd, split, kind)) is not None}
+
+
+def _maps_key(split: str, kind: str) -> str:
+    return f"{split}_maps_{kind}_sha256"
+
+
+def _require_frozen_maps(wd: Workdir, frozen: dict[str, str], split: str, conditions: Sequence[str]) -> None:
+    """Refused unless the maps of split of each map condition are those the freeze hashed (Ruling 40)."""
+    once = "Karten werden einmal vor dem Freeze gebaut und danach nie neu"
+    for kind in conditions:
+        if kind == _MAPLESS:
+            continue
+        expected, digest = frozen.get(_maps_key(split, kind)), maps_sha256(wd, split, kind)
+        if expected is None:
+            raise Refused(f"Start verweigert: Die Vorregistrierung hat keinen SHA-256 der Karten {kind} von {split}. "
+                          f"{once}; ein neuer Freeze startet alle Läufe von vorn.")
+        if digest != expected:
+            raise Refused(f"Start verweigert: Die Karten {kind} von {split} weichen vom Freeze ab (SHA-256 {digest}, "
+                          f"eingefroren {expected}). {once}: die eingefrorenen Karten zurückholen; ein neuer Freeze "
+                          f"startet alle Läufe von vorn.")
 
 
 def _prepare_logs(wd: Workdir, split: str, logs: list[Path], force: bool) -> None:
@@ -608,6 +650,20 @@ def _other_prompt(split: str, folder: Path, stale: list[Path], prompt: str) -> R
 
 def _set_aside(folder: Path, tag: str) -> str:
     return f"den Ordner beiseitelegen, etwa `mv {folder} {folder}-{tag}`, dann neu starten."
+
+
+def _require_aider() -> None:
+    """Refused unless the aider on PATH is AIDER_VERSION: another version ranks differently (Ruling 43)."""
+    install = (f"`uv tool install --python 3.12 aider-chat=={AIDER_VERSION}` (Runbook Abschnitt 1, Punkt 3), dann "
+               f"`liniennetz maps --kind K1` neu starten.")
+    try:
+        version = aider_version()
+    except (OSError, RuntimeError) as error:
+        raise Refused(f"Karten K1 verweigert, Aiders Version ist nicht lesbar: {str(error).rstrip('.')}. K1 braucht "
+                      f"aider {AIDER_VERSION}: {install}") from None
+    if version != AIDER_VERSION:
+        raise Refused(f"Karten K1 verweigert: aider {version} statt {AIDER_VERSION}; eine andere Version ordnet "
+                      f"anders. {install}")
 
 
 def _require_template() -> None:
@@ -756,18 +812,35 @@ def _print_map_summary(wd: Workdir, tasks: list[Task]) -> None:
         print("K1-Quelle: " + ", ".join(f"{source} {n}" for source, n in sorted(sources.items())))
 
 
-def _edge_verdict(check: EdgeCheck) -> str:
-    """Ruling 25: keep the name graph if Jedi confirms enough of its edges, or enough of those it resolves (then both
-    numbers go into the memo); else time the Jedi build first."""
-    target, resolved = _MIN_JEDI_PRECISION, check.resolved_precision
+def _edge_verdict(check: EdgeCheck) -> tuple[bool, str]:
+    """Whether the name graph stays in a repo, and the verdict line (Rulings 25 and 41).
+
+    It stays if Jedi confirms enough of its edges, or, given at least _MIN_RESOLVED_EDGES resolved edges, enough of
+    those (then both numbers go into the memo). With fewer, the evidence is too thin: a larger sample or the timed
+    Jedi build decides; else the Jedi build is timed first. Each share comes with its counts, so a share that rounds
+    to the target is not read as reaching it.
+    """
+    target = _MIN_JEDI_PRECISION
+    confirmed, among = _counted(check.confirmed, check.sample), _counted(check.confirmed, check.resolved)
+    timing = "`liniennetz graphs --resolver jedi` zuerst an einem Checkout zeitlich messen, dann entscheiden."
     if check.precision >= target:
-        return f"Namensgraph behalten: Jedi bestätigt {check.precision:.2f} ≥ {target:.2f}."
-    if resolved is not None and resolved >= target:
-        return (f"Namensgraph behalten: Präzision unter aufgelösten Stellen {resolved:.2f} ≥ {target:.2f} (Jedi "
-                f"bestätigt {check.precision:.2f}); beide Werte ins Memo.")
-    reason = ("Keine Stelle aufgelöst" if resolved is None
-              else f"Präzision unter aufgelösten Stellen {resolved:.2f} unter {target:.2f}")
-    return f"{reason}: `liniennetz graphs --resolver jedi` zuerst an einem Checkout zeitlich messen, dann entscheiden."
+        return True, f"Namensgraph behalten: Jedi bestätigt {confirmed} ≥ {target:.2f}."
+    if check.resolved < _MIN_RESOLVED_EDGES:
+        return False, (f"Zu wenig Belege: {check.resolved} von mindestens {_MIN_RESOLVED_EDGES} nötigen aufgelösten "
+                       f"Stellen. Größere Stichprobe ziehen (`liniennetz check-edges --sample N`) oder {timing}")
+    if check.confirmed / check.resolved >= target:
+        return True, (f"Namensgraph behalten: Präzision unter aufgelösten Stellen {among} ≥ {target:.2f} (Jedi "
+                      f"bestätigt {check.precision:.2f}, {check.confirmed} von {check.sample}); beide Werte ins Memo.")
+    return False, f"Präzision unter aufgelösten Stellen {among} unter {target:.2f}: {timing}"
+
+
+def _overall_edge_verdict(kept: dict[str, bool]) -> str:
+    """The name graph stays only if it stays in every repo checked (Ruling 41); kept maps a repo to its verdict."""
+    dropped = [repo for repo, keep in kept.items() if not keep]
+    if not dropped:
+        return f"Gesamturteil: Namensgraph behalten ({len(kept)} von {len(kept)} Repos)."
+    return (f"Gesamturteil: Namensgraph nicht behalten ({len(kept) - len(dropped)} von {len(kept)} Repos; nicht in "
+            f"{', '.join(dropped)}). Weiter nach {'dem Urteil' if len(dropped) == 1 else 'den Urteilen'} oben.")
 
 
 def _use_jedi_cache(cache: Path) -> None:
@@ -923,8 +996,9 @@ def _percent(part: int, whole: int, sign: bool = True) -> str:
     return f"{100 * part / whole:.1f}" + (" %" if sign else "")
 
 
-def _share(value: float | None) -> str:
-    return "–" if value is None else f"{value:.2f}"
+def _counted(part: int, whole: int) -> str:
+    """Share part/whole with two decimals and its counts, e.g. "0.80 (39 von 49)"; "–" for the share of nothing."""
+    return f"{part / whole:.2f} ({part} von {whole})" if whole else f"– ({part} von {whole})"
 
 
 def _head(text: str, lines: int) -> str:

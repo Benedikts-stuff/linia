@@ -40,7 +40,7 @@ from liniennetz.labels.routes import TaskLabels, label_task
 from liniennetz.maps.aider_map import pagerank_scores, ranking_scores, run_aider_ranking
 from liniennetz.maps.llm_map import LLMMapStats, llm_scores, summarize_files
 from liniennetz.maps.model import StationMap, build_map
-from liniennetz.maps.oracle import covered_fixes, oracle_scores
+from liniennetz.maps.oracle import covered_by, fix_balls, oracle_scores
 from liniennetz.maps.project import bucket_commits, survival
 from liniennetz.tokens import TokenCounter
 
@@ -54,6 +54,7 @@ _ENTRY = re.compile(r"- (\w+): (.*)")
 _AIDER_RANKING = "RepoMap.get_ranked_tags"  # K1 from aider's own ranking (Ruling 23)
 _PAGERANK = "pagerank_scores"  # PageRank on the Straßennetz, for a task without aider's ranking (Ruling 32)
 _CODE_ROOT = Path(__file__).resolve().parent  # inside the liniennetz checkout
+_CODE_PATHS = (":(top)src", ":(top)pyproject.toml", ":(top)uv.lock")  # the measurement code, as git pathspecs
 
 
 @dataclass(frozen=True)
@@ -140,8 +141,9 @@ def _run_one(condition: str, task: Task, context: TaskContext, llm: LLMClient, l
 
 
 def code_version(root: Path = _CODE_ROOT) -> dict[str, Any]:
-    """git_commit (HEAD) and git_dirty (git status shows changes, untracked files included) of the git checkout at
-    root, by default the one this code lies in; both None outside a git checkout.
+    """git_commit (HEAD) and git_dirty (git status shows changes to the measurement code: src/, pyproject.toml or
+    uv.lock, untracked files included) of the git checkout at root, by default the one this code lies in; both None
+    outside a git checkout. Changes elsewhere, such as notes under docs/, leave git_dirty False.
 
     Read once per process and root: the code that runs is the code imported at the start, even if the checkout
     changes during a long run.
@@ -154,8 +156,8 @@ def code_version(root: Path = _CODE_ROOT) -> dict[str, Any]:
 def _git_state(root: Path) -> tuple[str | None, bool | None]:
     try:
         head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
-        status = subprocess.run(["git", "-C", str(root), "--no-optional-locks", "status", "--porcelain"],
-                                capture_output=True, text=True)
+        status = subprocess.run(["git", "-C", str(root), "--no-optional-locks", "status", "--porcelain", "--",
+                                 *_CODE_PATHS], capture_output=True, text=True)
     except OSError:  # git is not installed
         return None, None
     if head.returncode != 0 or status.returncode != 0:
@@ -363,16 +365,30 @@ def sha256_file(path: Path) -> str:
 
 
 def sha256_path(path: Path) -> str:
-    """SHA-256 of a file; of a directory, SHA-256 of the lines "<relative path>  <SHA-256>" of all its files.
-
-    The lines are sorted by path, paths are POSIX, and each line ends with "\\n".
-    """
+    """SHA-256 of a file; of a directory, sha256_listing of all its files."""
     if not path.is_dir():
         return sha256_file(path)
-    files = sorted((Path(folder, name).relative_to(path).as_posix() for folder, _, names in os.walk(path)
-                    for name in names))
-    listing = "".join(f"{name}  {sha256_file(path / name)}\n" for name in files)
+    return sha256_listing(path, (Path(folder, name) for folder, _, names in os.walk(path) for name in names))
+
+
+def sha256_listing(base: Path, files: Iterable[Path]) -> str:
+    """SHA-256 of the lines "<path relative to base>  <SHA-256>" of files.
+
+    The lines are sorted by path, paths are POSIX, and each line ends with "\\n". So a file that moves changes it, as
+    one that changes does.
+    """
+    names = sorted(path.relative_to(base).as_posix() for path in files)
+    listing = "".join(f"{name}  {sha256_file(base / name)}\n" for name in names)
     return hashlib.sha256(listing.encode("utf-8")).hexdigest()
+
+
+def maps_sha256(wd: Workdir, split: str, kind: str) -> str | None:
+    """sha256_listing of the maps of kind of the tasks of split, relative to the work directory; None without any.
+
+    The freeze records it for the frozen splits, and run on them compares it (Ruling 40).
+    """
+    files = [path for task in wd.tasks(split) if (path := wd.map_file(kind, task.instance_id)).exists()]
+    return sha256_listing(wd.root, files) if files else None
 
 
 def named_sha256(paths: list[Path]) -> str:
@@ -697,13 +713,14 @@ def coverage_of_task(task: Task, wd: Workdir, count: TokenCounter, earlier: set[
 
     Per map kind: covered (whether the map covers every fix function, as oracle.coverage), fixes (their number) and
     covered_fixes (how many of them it covers, Ruling 34). Map kinds without a saved map are left out; the K4 map from
-    earlier tasks is built here, under the same budget.
+    earlier tasks is built here, under the same budget. The fix functions' balls are searched once for all maps.
     """
     iid = task.instance_id
     graph, target = wd.graph(iid), wd.labels(iid)
     maps = {kind: wd.map(kind, iid) for kind in MAP_KINDS if wd.map_file(kind, iid).exists()}
     maps[PAST_MAP] = build_map("K4", oracle_scores(target, wd.pool_labels(iid), allowed_ids=earlier), graph, count)
     fixes = set(target.fixes)
-    found = {kind: covered_fixes(m, graph, fixes) for kind, m in maps.items()}
+    balls = fix_balls(graph, fixes)
+    found = {kind: covered_by(m, balls) for kind, m in maps.items()}
     return {kind: {"covered": covered == fixes, "fixes": len(fixes), "covered_fixes": len(covered)}
             for kind, covered in found.items()}
