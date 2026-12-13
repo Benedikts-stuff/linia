@@ -1,5 +1,7 @@
-"""The shell scripts in rig/: syntax, and the decisions of night.sh, with stand-ins for uv and curl on PATH."""
+"""The shell scripts in rig/: syntax, the decisions of night.sh with stand-ins for uv and curl on PATH, and what
+record.sh records."""
 
+import json
 import os
 import shutil
 import subprocess
@@ -200,3 +202,50 @@ def test_a_server_that_night_starts_does_not_inherit_its_lock(tmp_path):
     code, out, calls = night(tmp_path, "--split", "dev", "--condition", "K0", runs="down 0", ENGINE="strata")
     assert code == 0 and "server.py läuft nicht mehr: starte neu" in out
     assert calls[2] == "fd 9 zu"
+
+
+def record(tmp_path, strata_pid=None):
+    """The record dir that `rig/record.sh` writes with a Strata build and pack in tmp_path and stand-ins for uv and
+    nvidia-smi on PATH; with strata_pid, server.py is that process."""
+    bin_dir, strata, rig, pack = tmp_path / "bin", tmp_path / "strata", tmp_path / "rig", tmp_path / "pack"
+    for folder in (bin_dir, strata / "build", rig, pack / "tokenizer"):
+        folder.mkdir(parents=True, exist_ok=True)
+    for name in ("uv", "nvidia-smi"):
+        (bin_dir / name).write_text("#!/bin/sh\necho \"$0 $*\"\n")
+        (bin_dir / name).chmod(0o755)
+    config = tmp_path / "strata-config.json"
+    config.write_text(json.dumps({"args": ["--pack", str(pack)], "log": str(tmp_path / "engine.log")}))
+    if strata_pid is not None:
+        (rig / "strata.pid").write_text(f"{strata_pid}\n")
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path), "STRATA_DIR": str(strata),
+           "STRATA_CONFIG": str(config), "RIG_DIR": str(rig)}
+    result = subprocess.run(["bash", str(RIG / "record.sh"), str(tmp_path / "record")], capture_output=True,
+                            text=True, env=env, timeout=120)
+    assert result.returncode == 0, result.stderr
+    return tmp_path / "record"
+
+
+@pytest.mark.skipif(shutil.which("nvcc") is not None, reason="nvcc liegt im PATH")
+def test_record_names_the_nvcc_of_the_strata_build_when_none_is_on_path(tmp_path):
+    # rig-14: the build script puts CUDA's bin folder on PATH only while it builds; CMake keeps the compiler it used.
+    nvcc = tmp_path / "cuda-13.4" / "bin" / "nvcc"
+    nvcc.parent.mkdir(parents=True)
+    nvcc.write_text("#!/bin/sh\necho 'Cuda compilation tools, release 13.4, V13.4.48'\n")
+    nvcc.chmod(0o755)
+    (tmp_path / "strata" / "build").mkdir(parents=True)
+    (tmp_path / "strata" / "build" / "CMakeCache.txt").write_text(f"CMAKE_CUDA_COMPILER:FILEPATH={nvcc}\n")
+    out = record(tmp_path)
+    assert (out / "nvcc.txt").read_text() == f"nvcc: {nvcc}\nCuda compilation tools, release 13.4, V13.4.48\n"
+
+
+@pytest.mark.skipif(not Path("/proc/self/limits").exists(), reason="kein /proc (nur Linux)")
+def test_record_takes_the_memlock_limit_of_the_running_server(tmp_path):
+    # rig-14: the limit that counts is server.py's (inherited by the engine), not that of record.sh's own shell.
+    with subprocess.Popen(["sleep", "60"]) as server:
+        try:
+            out = record(tmp_path, strata_pid=server.pid)
+            limits = Path(f"/proc/{server.pid}/limits").read_text().splitlines()
+        finally:
+            server.kill()
+    expected = [line for line in limits if line.startswith(("Limit", "Max locked memory"))]
+    assert (out / "memlock.txt").read_text().splitlines() == expected and len(expected) == 2

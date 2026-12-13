@@ -30,7 +30,13 @@ run strata-status.txt git -C "$D" status --porcelain
 run strata-binary.sha256 sha256sum "$D/build/strata"
 run cmake-flags.txt grep -E '^(STRATA_GEOMETRY|STRATA_WINDOW_MAX_T|CMAKE_CUDA_ARCHITECTURES|CMAKE_BUILD_TYPE)[:=]' \
   "$D/build/CMakeCache.txt"
-run nvcc.txt nvcc --version
+# nvcc: on PATH, else the CUDA compiler of the Strata build (the build script puts CUDA's bin folder on PATH only while
+# it builds), else the last one below /usr/local/cuda*
+nvcc=$(command -v nvcc || sed -n 's/^CMAKE_CUDA_COMPILER:[A-Z]*=//p' "$D/build/CMakeCache.txt" 2> /dev/null | head -n 1)
+if [ -z "$nvcc" ]; then
+  for candidate in /usr/local/cuda*/bin/nvcc; do [ -x "$candidate" ] && nvcc=$candidate; done
+fi
+run nvcc.txt bash -c 'echo "nvcc: $1"; "$1" --version' nvcc "${nvcc:-nvcc}"
 run strata-python.txt "$D/.venv/bin/python" -V
 if "$D/.venv/bin/python" -m pip --version > /dev/null 2>&1; then
   run strata-pip-freeze.txt "$D/.venv/bin/python" -m pip freeze
@@ -60,10 +66,12 @@ else
     > "$OUT/chat-template-check.txt"
 fi
 
-# The running server and engine: their environment (only STRATA_* and CUDA_*)
+# The running server and engine: their environment (only STRATA_* and CUDA_*), and the memlock limit of server.py,
+# which the engine inherits (a tmux server started before a limits.conf change keeps the old one)
 if [ -f "$RIG/strata.pid" ] && kill -0 "$(cat "$RIG/strata.pid")" 2> /dev/null; then
   spid=$(cat "$RIG/strata.pid")
   tr '\0' '\n' < "/proc/$spid/environ" | grep -E '^(STRATA_|CUDA_)' | sort > "$OUT/server-env.txt"
+  run memlock.txt grep -E '^(Limit|Max locked memory)' "/proc/$spid/limits"
   # The engine by name: in the foreground, server.py also has the tee of start-strata.sh as a child.
   epid=$(pgrep -P "$spid" -x strata | head -n 1)
   if [ -n "$epid" ]; then
@@ -73,7 +81,7 @@ if [ -f "$RIG/strata.pid" ] && kill -0 "$(cat "$RIG/strata.pid")" 2> /dev/null; 
     echo "keine Engine (Prozess strata) unter server.py gefunden" > "$OUT/engine-env.txt"
   fi
 else
-  echo "server.py läuft nicht (keine PID in $RIG/strata.pid)" > "$OUT/server-env.txt"
+  echo "server.py läuft nicht (keine PID in $RIG/strata.pid)" | tee "$OUT/server-env.txt" > "$OUT/memlock.txt"
 fi
 
 # GPU and system
@@ -81,7 +89,6 @@ run nvidia-smi.txt nvidia-smi -q
 run uname.txt uname -a
 run lscpu.txt lscpu
 run memory.txt free -m
-run memlock.txt bash -c 'ulimit -l'
 
 # Liniennetz itself
 run liniennetz-commit.txt git -C "$REPO" rev-parse HEAD
