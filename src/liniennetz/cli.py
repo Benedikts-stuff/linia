@@ -24,13 +24,15 @@ from statistics import mean
 from typing import Any
 from urllib.parse import urlsplit
 
+import jedi
+
 from liniennetz.config import CONDITIONS, K0_SUBSAMPLE, K4S_SUBSAMPLE, MAX_FIX_FUNCTIONS, SEED, SPLIT_SIZES
 from liniennetz.data.repos import CommitNotFound, checkout, commit_time, github_url
 from liniennetz.data.select import Selection, select_tasks, subsample, write_selection
 from liniennetz.data.tasks import Task, load_swe_gym, load_tasks_jsonl, save_tasks_jsonl
 from liniennetz.eval.gate import G0Result, g0_decision
 from liniennetz.eval.report import build_report
-from liniennetz.graph.resolve import jedi_precision
+from liniennetz.graph.resolve import EdgeCheck, jedi_edge_check
 from liniennetz.harness.agent import prompt_hash
 from liniennetz.harness.llm import ServerDown, engine_marker
 from liniennetz.harness.log import RunLogger
@@ -50,6 +52,7 @@ _SUBSAMPLES = {"K0": K0_SUBSAMPLE, "K4s": K4S_SUBSAMPLE}  # conditions that run 
 _BLOCK = 10  # tasks per block of run, so that partial results stay paired
 _COUNT_PROBE = "Liniennetz"  # counted once to find the counter's endpoint
 _EDGE_SAMPLE = 100
+_MIN_JEDI_PRECISION = 0.80  # runbook Step 4 and Ruling 25
 _PROBE_MIN_VALID = 19
 _ISSUE_LINES, _PATCH_LINES = 15, 60
 # Common options may come before or after the command; parse_args leaves out those not given (SUPPRESS).
@@ -67,6 +70,7 @@ def main(argv: list[str] | None = None) -> int:
         if not hasattr(args, key):
             setattr(args, key, value)
     args.server = args.server.rstrip("/")
+    _use_jedi_cache(args.cache)
     try:
         return args.handler(args)
     except ServerDown as error:
@@ -116,7 +120,7 @@ def cmd_graphs(args: argparse.Namespace) -> int:
     todo = [task for task in tasks
             if args.force or task.instance_id in replaced or not wd.graph_file(task.instance_id).exists()]
     _fetch_commits(todo, args.cache)
-    _each(build_task_graph, [(task, wd, args.cache, resolver) for task in todo], args.jobs, "graphs")
+    _each(build_task_graph, [(task, wd, args.cache, resolver) for task in todo], args.jobs, "graphs", args.cache)
     print(f"Straßennetze: {len(todo)} gebaut, {len(tasks) - len(todo)} schon vorhanden.")
     if replaced:
         print(f"{len(replaced)} Straßennetze mit dem Resolver {resolver} neu gebaut: Labels und Karten bauen darauf "
@@ -153,7 +157,7 @@ def cmd_labels(args: argparse.Namespace) -> int:
             return {other.instance_id: fixes[other.instance_id] for other in [*pools[task.repo], task]}
 
         jobs = [(task, pools[task.repo], pool_fixes(task), wd) for task in todo]
-        _each(label_target, jobs, args.jobs, "labels")
+        _each(label_target, jobs, args.jobs, "labels", args.cache)
     if args.sample:
         _print_sample(wd, targets)
     else:
@@ -177,7 +181,7 @@ def cmd_maps(args: argparse.Namespace) -> int:
         if args.kind == "K1":
             _fetch_commits(todo, args.cache)
         jobs = [(args.kind, task, wd, args.cache, args.server) for task in todo]
-        _each(build_map_file, jobs, args.jobs, f"maps {args.kind}")
+        _each(build_map_file, jobs, args.jobs, f"maps {args.kind}", args.cache)
         built = len(todo)
     print(f"Karten {args.kind}: {built} gebaut, {len(tasks) - built} schon vorhanden.")
     _print_map_summary(wd, tasks)
@@ -214,7 +218,11 @@ def cmd_coverage(args: argparse.Namespace) -> int:
 
 
 def cmd_check_edges(args: argparse.Namespace) -> int:
-    """Jedi precision of the name graph on 100 edges each of two repos (drawn with the seed), first dev task each."""
+    """Jedi's check of the name graph on 100 edges each of two repos (drawn with the seed), first dev task each.
+
+    Per repo the shares of the edges that Jedi confirms (the plan's Jedi precision), contradicts or cannot resolve, the
+    precision among the resolved ones, and the verdict of Ruling 25 (_edge_verdict).
+    """
     wd = Workdir(args.work)
     dev = _split_tasks(wd, ("dev",))
     repos = sorted({task.repo for task in dev})
@@ -222,13 +230,16 @@ def cmd_check_edges(args: argparse.Namespace) -> int:
     for repo in sorted(random.Random(SEED).sample(repos, min(2, len(repos)))):
         task = min((task for task in dev if task.repo == repo), key=lambda task: task.instance_id)
         _require(wd.graph_file, [task], "Straßennetze", "liniennetz graphs")
-        graph = wd.graph(task.instance_id)
-        share = jedi_precision(checkout(github_url(repo), task.base_commit, args.cache), graph, sample=_EDGE_SAMPLE)
-        edges = min(_EDGE_SAMPLE, sum(map(len, graph.edges.values())))
-        print(f"{repo} ({task.instance_id}): Jedi bestätigt {share:.2f} von {edges} Kanten")
-        shares.append(share)
+        root = checkout(github_url(repo), task.base_commit, args.cache)
+        check = jedi_edge_check(root, wd.graph(task.instance_id), sample=_EDGE_SAMPLE)
+        contradicted, unresolved = check.contradicted / check.sample, check.unresolved / check.sample
+        print(f"{repo} ({task.instance_id}): {check.sample} Kanten; Jedi bestätigt {check.precision:.2f}, "
+              f"widerspricht {contradicted:.2f}, unaufgelöst {unresolved:.2f}; "
+              f"Präzision unter aufgelösten Stellen {_share(check.resolved_precision)}")
+        print(f"  {_edge_verdict(check)}")
+        shares.append(check.precision)
     if shares:
-        print(f"Jedi-Präzision im Mittel: {mean(shares):.2f} (Ziel: mindestens 0.80)")
+        print(f"Jedi-Präzision im Mittel: {mean(shares):.2f} (Ziel: mindestens {_MIN_JEDI_PRECISION:.2f})")
     return 0
 
 
@@ -405,7 +416,7 @@ def cmd_report(args: argparse.Namespace) -> int:
 def _parser() -> argparse.ArgumentParser:
     common = argparse.ArgumentParser(add_help=False, argument_default=argparse.SUPPRESS)
     common.add_argument("--work", type=Path, help="Arbeitsverzeichnis (Standard: data/phase0)")
-    common.add_argument("--cache", type=Path, help="Repo-Cache (Standard: cache)")
+    common.add_argument("--cache", type=Path, help="Repo-Cache, mit Jedis Cache unter jedi/ (Standard: cache)")
     common.add_argument("--server", help="Inferenzserver ohne /v1 (Standard: http://localhost:8080)")
     common.add_argument("--tool-protocol", choices=("native", "text"),
                         help="Werkzeugformat; text hüllt den Client in TextToolAdapter (Standard: native)")
@@ -730,6 +741,25 @@ def _print_map_summary(wd: Workdir, tasks: list[Task]) -> None:
         print("K1-Quelle: " + ", ".join(f"{source} {n}" for source, n in sorted(sources.items())))
 
 
+def _edge_verdict(check: EdgeCheck) -> str:
+    """Ruling 25: keep the name graph if Jedi confirms enough of its edges, or enough of those it resolves (then both
+    numbers go into the memo); else time the Jedi build first."""
+    target, resolved = _MIN_JEDI_PRECISION, check.resolved_precision
+    if check.precision >= target:
+        return f"Namensgraph behalten: Jedi bestätigt {check.precision:.2f} ≥ {target:.2f}."
+    if resolved is not None and resolved >= target:
+        return (f"Namensgraph behalten: Präzision unter aufgelösten Stellen {resolved:.2f} ≥ {target:.2f} (Jedi "
+                f"bestätigt {check.precision:.2f}); beide Werte ins Memo.")
+    reason = ("Keine Stelle aufgelöst" if resolved is None
+              else f"Präzision unter aufgelösten Stellen {resolved:.2f} unter {target:.2f}")
+    return f"{reason}: `liniennetz graphs --resolver jedi` zuerst an einem Checkout zeitlich messen, dann entscheiden."
+
+
+def _use_jedi_cache(cache: Path) -> None:
+    """Jedi's parso pickles go to <cache>/jedi instead of the user's cache, for the rest of this process."""
+    jedi.settings.cache_directory = str((cache / "jedi").resolve())
+
+
 def _print_coverage(summary: dict[str, dict[str, Any]]) -> None:
     print(_table(["Karte", "Aufgaben", "abgedeckt", "Anteil (%)"],
                  [[kind, str(s["tasks"]), str(s["covered"]), _percent(s["covered"], s["tasks"], sign=False)]
@@ -784,14 +814,17 @@ def _commit_times(tasks: list[Task], cache: Path) -> dict[str, int]:
     return {task.instance_id: times[task.repo, task.base_commit] for task in tasks}
 
 
-def _each(fn: Callable[..., Any], calls: list[tuple], jobs: int, label: str) -> None:
-    """fn(*args) for each args of calls, in a pool of jobs processes if jobs > 1; progress goes to stderr."""
+def _each(fn: Callable[..., Any], calls: list[tuple], jobs: int, label: str, cache: Path) -> None:
+    """fn(*args) for each args of calls, in a pool of jobs processes if jobs > 1; progress goes to stderr.
+
+    The pool's processes start afresh, so they too point Jedi's cache below cache (_use_jedi_cache).
+    """
     if jobs <= 1 or len(calls) <= 1:
         for done, call in enumerate(calls, start=1):
             fn(*call)
             _progress(label, done, len(calls))
         return
-    pool = ProcessPoolExecutor(max_workers=jobs)
+    pool = ProcessPoolExecutor(max_workers=jobs, initializer=_use_jedi_cache, initargs=(cache,))
     try:
         futures = [pool.submit(fn, *call) for call in calls]
         for done, future in enumerate(as_completed(futures), start=1):
@@ -859,6 +892,10 @@ def _percent(part: int, whole: int, sign: bool = True) -> str:
     if not whole:
         return "–"
     return f"{100 * part / whole:.1f}" + (" %" if sign else "")
+
+
+def _share(value: float | None) -> str:
+    return "–" if value is None else f"{value:.2f}"
 
 
 def _head(text: str, lines: int) -> str:

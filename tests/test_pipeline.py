@@ -52,8 +52,9 @@ def test_cli_help_exits_cleanly():
     assert exc.value.code == 0
 
 # Beyond the plan's tests: the controller rulings for Task 14 (engine marker, round-robin order, /health, freeze
-# hashes and entries, K1 budgets, K3 time buckets, the run guard with frozen settings, report on a work directory)
-# and a smoke test of the runbook commands on a mirror of the fixture repo, with a stand-in for the server.
+# hashes and entries, K1 budgets, K3 time buckets, the run guard with frozen settings, report on a work directory),
+# check-edges and Jedi's cache directory (Rulings 25 and 35), and a smoke test of the runbook commands on a mirror of
+# the fixture repo, with a stand-in for the server.
 
 import hashlib
 import json
@@ -63,8 +64,10 @@ import subprocess
 import threading
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import jedi
 from liniennetz import cli, pipeline
 from liniennetz.data.tasks import save_tasks_jsonl
+from liniennetz.graph.resolve import EdgeCheck
 from liniennetz.harness import agent
 from liniennetz.harness.agent import RunResult, prompt_hash
 from liniennetz.harness.log import RunLogger
@@ -383,6 +386,71 @@ def test_run_ends_with_exit_code_2_while_the_engine_is_not_loaded(tmp_path, serv
     assert capsys.readouterr().err == (f"{cli.SERVER_DOWN}\nEngine nicht geladen: `curl -X POST {stub.url}/load`\n")
     argv = ["--work", str(wd.root), "--server", closed_port_url(), "run", "--split", "dev", "--condition", "K0"]
     assert main(argv) == 2
+
+HALF_RESOLVED = (
+    "class Runner:\n"
+    "    def run(self):\n"
+    "        pass\n"
+    "\n"
+    "def confirmed():\n"
+    "    return Runner().run()\n"   # Jedi finds the target
+    "\n"
+    "def unresolved(x):\n"
+    "    return x.run()\n"          # Jedi finds no definition
+)
+
+def test_check_edges_prints_the_jedi_outcomes_and_a_verdict_per_repo(tmp_path, capsys):
+    wd, cache = Workdir(tmp_path / "work"), tmp_path / "cache"
+    tasks = [Task("dev-shop", "o/shop", "c" * 40, ISSUE, ""), Task("dev-half", "o/half", "c" * 40, ISSUE, "")]
+    wd.root.mkdir()
+    save_tasks_jsonl(tasks, wd.tasks_file("dev"))
+    shop, half = (cache / "trees" / f"{name}@{'c' * 12}" for name in ("o__shop", "o__half"))
+    shutil.copytree(FIX, shop, ignore=shutil.ignore_patterns("__pycache__"))
+    half.mkdir(parents=True)
+    (half / "m.py").write_text(HALF_RESOLVED)
+    for task, tree in zip(tasks, (shop, half)):
+        (tree / ".liniennetz-ok").touch()  # checkout finds the tree without git
+        write_json(wd.graph_file(task.instance_id), build_graph(tree).to_json())
+    assert main(["--work", str(wd.root), "--cache", str(cache), "check-edges"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "o/half (dev-half): 2 Kanten; Jedi bestätigt 0.50, widerspricht 0.00, unaufgelöst 0.50; "
+        "Präzision unter aufgelösten Stellen 1.00",
+        "  Namensgraph behalten: Präzision unter aufgelösten Stellen 1.00 ≥ 0.80 (Jedi bestätigt 0.50); "
+        "beide Werte ins Memo.",
+        "o/shop (dev-shop): 7 Kanten; Jedi bestätigt 1.00, widerspricht 0.00, unaufgelöst 0.00; "
+        "Präzision unter aufgelösten Stellen 1.00",
+        "  Namensgraph behalten: Jedi bestätigt 1.00 ≥ 0.80.",
+        "Jedi-Präzision im Mittel: 0.75 (Ziel: mindestens 0.80)",
+    ]
+    assert any((cache / "jedi").rglob("*.pkl"))  # Ruling 35: Jedi's parso pickles lie below --cache
+
+@pytest.mark.parametrize("check, verdict", [
+    (EdgeCheck(8, 2, 0), "Namensgraph behalten: Jedi bestätigt 0.80 ≥ 0.80."),
+    (EdgeCheck(52, 9, 39), "Namensgraph behalten: Präzision unter aufgelösten Stellen 0.85 ≥ 0.80 (Jedi bestätigt "
+                           "0.52); beide Werte ins Memo."),
+    (EdgeCheck(52, 20, 28), "Präzision unter aufgelösten Stellen 0.72 unter 0.80: `liniennetz graphs --resolver "
+                            "jedi` zuerst an einem Checkout zeitlich messen, dann entscheiden."),
+    (EdgeCheck(0, 0, 3), "Keine Stelle aufgelöst: `liniennetz graphs --resolver jedi` zuerst an einem Checkout "
+                         "zeitlich messen, dann entscheiden."),
+])
+def test_check_edges_verdict_follows_ruling_25(check, verdict):
+    assert cli._edge_verdict(check) == verdict
+
+def test_jedi_cache_goes_below_the_cache_dir(tmp_path):
+    # Ruling 35: a Jedi rebuild leaves tens of GB of parso pickles; they belong below --cache, not in the user's cache.
+    cli._use_jedi_cache(tmp_path / "cache")
+    assert jedi.settings.cache_directory == str((tmp_path / "cache" / "jedi").resolve())
+
+def record_jedi_cache(path):
+    """Writes the Jedi cache directory of the process that runs it to path."""
+    path.write_text(jedi.settings.cache_directory)
+
+def test_pool_workers_keep_jedi_cache_below_the_cache_dir(tmp_path):
+    # graphs --resolver jedi runs in a pool, and spawned workers start with Jedi's default directory.
+    cache = tmp_path / "cache"
+    cli._each(record_jedi_cache, [(tmp_path / "a.txt",), (tmp_path / "b.txt",)], 2, "jedi", cache)
+    expected = str((cache / "jedi").resolve())
+    assert (tmp_path / "a.txt").read_text() == (tmp_path / "b.txt").read_text() == expected
 
 def runnable(tmp_path, iid):
     """Work dir and cache in which run can take iid under K0 (no maps): graph, labels and a checked-out tree."""

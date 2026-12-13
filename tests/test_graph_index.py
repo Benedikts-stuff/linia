@@ -58,6 +58,23 @@ def test_walk_skips_hidden_and_tool_folders_below_the_root(tmp_path):
     assert list(nodes) == ["pkg/mod.py::f"] and skipped == []
     assert not nodes["pkg/mod.py::f"].is_test
 
+def test_venv_env_build_and_dist_are_skipped_only_at_the_root(tmp_path):
+    # Ruling 20: deeper down they are packages, e.g. conan/tools/env and conans/client/build in conan.
+    body = "def f():\n    pass\n"
+    write(tmp_path, {
+        "conan/tools/env/__init__.py": body, "conan/tools/env/environment.py": body,
+        "conan/tools/build/flags.py": body, "conans/client/build/cmake.py": body,
+        "pkg/venv/a.py": body, "pkg/dist/a.py": body,
+        "venv/a.py": body, "env/a.py": body, "build/a.py": body, "dist/a.py": body,
+        "conan/tools/node_modules/a.py": body, "conan/lib/site-packages/a.py": body,
+        "conan/tools/env/__pycache__/a.py": body, "conan/tools/.hidden/a.py": body,
+    })
+    nodes, skipped = index_functions(tmp_path)
+    assert sorted(nodes) == [
+        "conan/tools/build/flags.py::f", "conan/tools/env/__init__.py::f", "conan/tools/env/environment.py::f",
+        "conans/client/build/cmake.py::f", "pkg/dist/a.py::f", "pkg/venv/a.py::f"]
+    assert skipped == []
+
 def test_is_test_path():
     for path in ("tests/a.py", "pkg/test/a.py", "pkg/tests/sub/a.py", "pkg/test_a.py", "pkg/a_test.py",
                  "conftest.py", "pkg/conftest.py"):

@@ -11,7 +11,8 @@ from pathlib import Path
 from liniennetz.graph.model import CodeGraph, FunctionNode, node_id
 from liniennetz.graph.resolve import JediResolver, NameResolver
 
-_SKIP_DIRS = frozenset({"venv", "env", "build", "dist", "node_modules", "site-packages", "__pycache__"})
+_SKIP_DIRS = frozenset({"node_modules", "site-packages", "__pycache__"})  # at every depth, as dot folders
+_ROOT_SKIP_DIRS = frozenset({"venv", "env", "build", "dist"})  # only at the root: deeper, maybe packages
 _TEST_DIRS = frozenset({"tests", "test"})
 _SOURCE_ROOTS = ("", "src/")  # absolute imports: the repo root and a src layout
 _FunctionDef = ast.FunctionDef | ast.AsyncFunctionDef
@@ -21,13 +22,15 @@ _FunctionDef = ast.FunctionDef | ast.AsyncFunctionDef
 class CallSite:
     """Call in a function body. line is 1-based, col the 0-based character column of the called name.
 
-    For obj.name(...) the position is that of name, and receiver is obj if obj is a plain name.
+    attribute is True for obj.name(...), whose position is that of name and whose receiver is obj
+    if obj is a plain name; a plain-name call name(...) has attribute False and receiver None.
     """
 
     name: str
     line: int
     col: int
     receiver: str | None
+    attribute: bool
 
 
 def build_graph(repo_root: Path, resolver: str = "name") -> CodeGraph:
@@ -166,12 +169,12 @@ def _call_sites(fn: _FunctionDef, lines: list[str]) -> Iterator[CallSite]:
 def _call_site(func: ast.expr, lines: list[str]) -> CallSite | None:
     """Site of a call of a plain name or an attribute; other callees such as f()() have no name."""
     if isinstance(func, ast.Name):
-        return CallSite(func.id, func.lineno, _char_col(lines[func.lineno - 1], func.col_offset), None)
+        return CallSite(func.id, func.lineno, _char_col(lines[func.lineno - 1], func.col_offset), None, False)
     if isinstance(func, ast.Attribute):
         line = func.end_lineno
         col = _char_col(lines[line - 1], func.end_col_offset) - len(func.attr)
         receiver = func.value.id if isinstance(func.value, ast.Name) else None
-        return CallSite(func.attr, line, col, receiver)
+        return CallSite(func.attr, line, col, receiver, True)
     return None
 
 
@@ -200,11 +203,16 @@ def _module_files(repo_root: Path, parts: list[str], roots: tuple[str, ...]) -> 
 
 
 def _python_files(repo_root: Path) -> list[str]:
-    """Sorted relative POSIX paths of all *.py files outside hidden and tool folders."""
+    """Sorted relative POSIX paths of all *.py files outside hidden and tool folders.
+
+    Folders starting with "." and those in _SKIP_DIRS are skipped at every depth, those in
+    _ROOT_SKIP_DIRS only directly below repo_root (e.g. conan/tools/env is a package).
+    """
     paths: list[str] = []
     for folder, subfolders, files in os.walk(repo_root, onerror=_raise):
-        subfolders[:] = [d for d in subfolders if not d.startswith(".") and d not in _SKIP_DIRS]
         rel = Path(folder).relative_to(repo_root)
+        skip = (_SKIP_DIRS | _ROOT_SKIP_DIRS) if not rel.parts else _SKIP_DIRS
+        subfolders[:] = [d for d in subfolders if not d.startswith(".") and d not in skip]
         paths += [(rel / f).as_posix() for f in files if f.endswith(".py")]
     return sorted(paths)
 

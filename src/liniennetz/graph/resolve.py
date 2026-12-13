@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import random
-from collections import defaultdict
+from collections import Counter, defaultdict
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -33,11 +34,14 @@ class NameResolver:
     def resolve(self, caller: FunctionNode, site: CallSite) -> set[str]:
         """Ids of the nodes that site may call.
 
-        Rules in order: candidates are the nodes named site.name, test nodes only for a test caller;
-        self.name() takes the caller's own method if there is one; otherwise candidates in the same
-        file, else in imported files, else all; more than AMBIGUOUS_MAX_CANDIDATES link nothing.
+        Rules in order: candidates are the nodes named site.name, test nodes only for a test caller,
+        and for a plain-name call name(...) only module-level functions, since a bare name never
+        resolves to class scope; self.name() takes the caller's own method if there is one; otherwise
+        candidates in the same file, else in imported files, else all; more than
+        AMBIGUOUS_MAX_CANDIDATES link nothing.
         """
-        candidates = [n for n in self._by_name.get(site.name, ()) if _may_call(caller, n)]
+        candidates = [n for n in self._by_name.get(site.name, ())
+                      if _may_call(caller, n) and (site.attribute or "." not in n.qualname)]
         own_class = caller.qualname.rpartition(".")[0]
         if site.receiver == "self" and own_class:
             own = self._nodes.get(node_id(caller.path, f"{own_class}.{site.name}"))
@@ -68,7 +72,14 @@ class JediResolver:
         self._script: jedi.Script | None = None
 
     def resolve(self, caller: FunctionNode, site: CallSite) -> set[str]:
-        definitions = self._script_for(caller.path).goto(site.line, site.col, follow_imports=True)
+        return self.nodes_of(self.goto(caller, site))
+
+    def goto(self, caller: FunctionNode, site: CallSite) -> list[jedi.api.classes.Name]:
+        """All definitions that Jedi's goto finds for site, in or outside the repo, of any type."""
+        return self._script_for(caller.path).goto(site.line, site.col, follow_imports=True)
+
+    def nodes_of(self, definitions: list[jedi.api.classes.Name]) -> set[str]:
+        """Ids of the nodes that hold the function definitions among definitions."""
         return {node.id for definition in definitions if (node := self._node_of(definition)) is not None}
 
     def _script_for(self, path: str) -> jedi.Script:
@@ -88,11 +99,41 @@ class JediResolver:
         return self._graph.node_at(module_path.relative_to(self._root).as_posix(), definition.line)
 
 
-def jedi_precision(repo_root: Path, graph: CodeGraph, sample: int = 100, seed: int = 0) -> float:
-    """Share of a random sample of the name graph's edges that Jedi confirms.
+@dataclass(frozen=True)
+class EdgeCheck:
+    """Jedi's verdict on a sample of the name graph's edges, as numbers of edges.
 
-    An edge caller -> callee counts if Jedi resolves one of the call sites from which the
-    NameResolver drew this edge to callee too. Raises ValueError if the sample is empty.
+    confirmed: Jedi resolves a call site behind the edge to the callee; contradicted: not confirmed, but
+    Jedi finds a definition at these sites (in or outside the repo, e.g. a builtin); unresolved: Jedi
+    finds no definition at all.
+    """
+
+    confirmed: int
+    contradicted: int
+    unresolved: int
+
+    @property
+    def sample(self) -> int:
+        return self.confirmed + self.contradicted + self.unresolved
+
+    @property
+    def precision(self) -> float:
+        """The plan's Jedi precision: the confirmed share of the sample."""
+        return self.confirmed / self.sample
+
+    @property
+    def resolved_precision(self) -> float | None:
+        """Confirmed share of the edges Jedi resolves (confirmed or contradicted); None without any."""
+        resolved = self.confirmed + self.contradicted
+        return self.confirmed / resolved if resolved else None
+
+
+def jedi_edge_check(repo_root: Path, graph: CodeGraph, sample: int = 100, seed: int = 0) -> EdgeCheck:
+    """Jedi's verdict on a random sample of the name graph's edges, drawn with seed.
+
+    An edge caller -> callee is checked at the call sites from which the NameResolver drew it; an edge
+    it draws from none (e.g. in a Jedi graph) counts as unresolved. Raises ValueError if the sample is
+    empty.
     """
     from liniennetz.graph.build import extract_calls, module_imports  # build imports this module
 
@@ -105,11 +146,31 @@ def jedi_precision(repo_root: Path, graph: CodeGraph, sample: int = 100, seed: i
     paths = {node.path for node in callers.values()}
     names = NameResolver(graph.nodes, {path: module_imports(repo_root, path) for path in paths})
     jedi_resolver = JediResolver(repo_root, graph.nodes)
-    hits = sum(
-        any(callee in jedi_resolver.resolve(callers[caller], site)
-            for site in sites.get(caller, []) if callee in names.resolve(callers[caller], site))
-        for caller, callee in picked)
-    return hits / len(picked)
+    outcomes = Counter(_edge_outcome(names, jedi_resolver, callers[caller], callee, sites.get(caller, []))
+                       for caller, callee in picked)
+    return EdgeCheck(outcomes["confirmed"], outcomes["contradicted"], outcomes["unresolved"])
+
+
+def jedi_precision(repo_root: Path, graph: CodeGraph, sample: int = 100, seed: int = 0) -> float:
+    """Share of a random sample of the name graph's edges that Jedi confirms (EdgeCheck.precision).
+
+    An edge caller -> callee counts if Jedi resolves one of the call sites from which the
+    NameResolver drew this edge to callee too. Raises ValueError if the sample is empty.
+    """
+    return jedi_edge_check(repo_root, graph, sample, seed).precision
+
+
+def _edge_outcome(names: NameResolver, jedi_resolver: JediResolver, caller: FunctionNode, callee: str,
+                  sites: list[CallSite]) -> str:
+    """confirmed, contradicted or unresolved (see EdgeCheck) for the edge caller -> callee."""
+    found = False
+    for site in sites:
+        if callee in names.resolve(caller, site):
+            definitions = jedi_resolver.goto(caller, site)
+            if callee in jedi_resolver.nodes_of(definitions):
+                return "confirmed"
+            found = found or bool(definitions)
+    return "contradicted" if found else "unresolved"
 
 
 def _may_call(caller: FunctionNode, callee: FunctionNode) -> bool:

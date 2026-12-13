@@ -5,7 +5,7 @@ from tests.helpers import FIX
 import jedi
 from liniennetz.config import AMBIGUOUS_MAX_CANDIDATES
 from liniennetz.graph.build import CallSite, extract_calls, index_functions, module_imports
-from liniennetz.graph.resolve import JediResolver, NameResolver, jedi_precision
+from liniennetz.graph.resolve import EdgeCheck, JediResolver, NameResolver, jedi_edge_check, jedi_precision
 
 EXPECTED = [
     ("shop/api.py::create_order", "shop/service.py::OrderService.place"),
@@ -78,12 +78,12 @@ def test_extract_calls_reads_names_receivers_and_character_columns(tmp_path):
     # Decorators and default values run outside the body; the property setter shares the getter's node;
     # a lambda called directly has no name; columns count characters, not UTF-8 bytes ("äöü").
     assert extract_calls(tmp_path, nodes) == {
-        "m.py::Box.size": [CallSite("measure", 5, 20, "self"), CallSite("getcwd", 5, 31, "os")],
-        "m.py::Box.area": [CallSite("width", 9, 15, None), CallSite("store", 13, 8, None)],
+        "m.py::Box.size": [CallSite("measure", 5, 20, "self", True), CallSite("getcwd", 5, 31, "os", True)],
+        "m.py::Box.area": [CallSite("width", 9, 15, None, False), CallSite("store", 13, 8, None, False)],
         "m.py::outer": [
-            CallSite("helper", 18, 15, None), CallSite("strip", 19, 33, "label"),
-            CallSite("run", 21, 9, "cb"), CallSite("inner", 22, 11, None),
-            CallSite("x", 22, 21, None), CallSite("late", 22, 48, None),
+            CallSite("helper", 18, 15, None, False), CallSite("strip", 19, 33, "label", True),
+            CallSite("run", 21, 9, "cb", True), CallSite("inner", 22, 11, None, False),
+            CallSite("x", 22, 21, None, False), CallSite("late", 22, 48, None, False),
         ],
         "m.py::quiet": [],
     }
@@ -93,7 +93,7 @@ def test_extract_calls_reads_names_receivers_and_character_columns(tmp_path):
 def test_a_utf8_bom_does_not_shift_call_columns(tmp_path):
     write(tmp_path, {"bom.py": "\ufeffdef f(): return g()\n\ndef g():\n    pass\n"})
     nodes, _ = index_functions(tmp_path)
-    assert extract_calls(tmp_path, nodes)["bom.py::f"] == [CallSite("g", 1, 16, None)]
+    assert extract_calls(tmp_path, nodes)["bom.py::f"] == [CallSite("g", 1, 16, None, False)]
     assert edges(build_graph(tmp_path, resolver="jedi")) == [("bom.py::f", "bom.py::g")]
 
 RULES = {
@@ -142,6 +142,37 @@ def test_name_resolver_rules(tmp_path):
         ("pkg/a.py::A.run", "pkg/c.py::unique"),
         ("tests/test_a.py::test_run", "pkg/c.py::unique"),
         ("tests/test_a.py::test_run", "tests/conftest.py::fixture"),
+    ]
+
+PLAIN_NAMES = {
+    "pkg/a.py": (
+        "from pkg import b\n"
+        "\n"
+        "class StringMethods:\n"
+        "    def len(self):\n"
+        "        pass\n"
+        "\n"
+        "    def helper(self):\n"
+        "        pass\n"
+        "\n"
+        "def count(x):\n"
+        "    return len(x)\n"       # the builtin: no module-level function len, so no edge
+        "\n"
+        "def measure(s):\n"
+        "    return s.len()\n"      # an attribute call keeps plan rule 1
+        "\n"
+        "def use():\n"
+        "    return helper()\n"     # the method in this file is no candidate: the imported b.py wins
+    ),
+    "pkg/b.py": "def helper():\n    pass\n",
+}
+
+def test_a_plain_name_call_links_only_module_level_functions(tmp_path):
+    # Ruling 21: a bare name in a function body never resolves to class scope.
+    write(tmp_path, PLAIN_NAMES)
+    assert edges(build_graph(tmp_path)) == [
+        ("pkg/a.py::measure", "pkg/a.py::StringMethods.len"),
+        ("pkg/a.py::use", "pkg/b.py::helper"),
     ]
 
 def classes_with_run(names):
@@ -277,7 +308,7 @@ def test_jedi_resolver_ignores_definitions_outside_the_repo(tmp_path):
     nodes, _ = index_functions(tmp_path)
     caller = nodes["m.py::join"]
     [site] = extract_calls(tmp_path, nodes)[caller.id]
-    assert site == CallSite("join", 4, 19, None)
+    assert site == CallSite("join", 4, 19, None, True)  # an attribute call whose receiver is no plain name
     assert NameResolver(nodes, {}).resolve(caller, site) == {"m.py::join"}
     assert JediResolver(tmp_path, nodes).resolve(caller, site) == set()
 
@@ -293,6 +324,7 @@ def test_jedi_precision_counts_name_edges_that_jedi_confirms(tmp_path):
     g = build_graph(tmp_path)
     assert edges(g) == [("m.py::main", "m.py::A.run"), ("m.py::main", "m.py::B.run")]
     assert jedi_precision(tmp_path, g) == 0.5
+    assert jedi_edge_check(tmp_path, g) == EdgeCheck(confirmed=1, contradicted=1, unresolved=0)  # Jedi finds A.run
     singles = [jedi_precision(tmp_path, g, sample=1, seed=seed) for seed in range(8)]
     assert set(singles) == {0.0, 1.0}
     assert singles == [jedi_precision(tmp_path, g, sample=1, seed=seed) for seed in range(8)]
@@ -307,6 +339,45 @@ def test_jedi_precision_checks_only_the_call_sites_behind_the_edge(tmp_path):
     assert edges(g) == [("lib/use.py::main", "lib/core.py::target")]  # drawn from x.target() only
     assert edges(build_graph(tmp_path, resolver="jedi")) == edges(g)  # found through alias() only
     assert jedi_precision(tmp_path, g) == 0.0
+    assert jedi_edge_check(tmp_path, g) == EdgeCheck(confirmed=0, contradicted=0, unresolved=1)
+
+EDGE_CHECK = (
+    "class Runner:\n"
+    "    def run(self):\n"
+    "        pass\n"
+    "\n"
+    "    def split(self):\n"
+    "        pass\n"
+    "\n"
+    "def confirmed():\n"
+    "    return Runner().run()\n"   # Jedi finds the target
+    "\n"
+    "def contradicted():\n"
+    '    return "a b".split()\n'    # Jedi finds str.split of the builtins, not Runner.split
+    "\n"
+    "def unresolved(x):\n"
+    "    return x.run()\n"          # Jedi finds no definition: nothing is known about x
+)
+
+def test_jedi_edge_check_tells_confirmed_contradicted_and_unresolved_edges(tmp_path):
+    # Ruling 25: jedi_precision keeps the plan's value confirmed / sample; the check also counts the other two.
+    write(tmp_path, {"m.py": EDGE_CHECK})
+    g = build_graph(tmp_path)
+    assert edges(g) == [("m.py::confirmed", "m.py::Runner.run"), ("m.py::contradicted", "m.py::Runner.split"),
+                        ("m.py::unresolved", "m.py::Runner.run")]
+    check = jedi_edge_check(tmp_path, g)
+    assert check == EdgeCheck(confirmed=1, contradicted=1, unresolved=1) and check.sample == 3
+    assert check.precision == jedi_precision(tmp_path, g) == pytest.approx(1 / 3)
+    assert check.resolved_precision == 0.5  # confirmed among confirmed and contradicted
+
+def test_jedi_precision_and_the_edge_check_draw_the_same_edges(tmp_path):
+    write(tmp_path, {"m.py": EDGE_CHECK})
+    g = build_graph(tmp_path)
+    checks = [jedi_edge_check(tmp_path, g, sample=1, seed=seed) for seed in range(8)]
+    assert [check.precision for check in checks] == [jedi_precision(tmp_path, g, sample=1, seed=seed)
+                                                     for seed in range(8)]
+    assert set(checks) == {EdgeCheck(1, 0, 0), EdgeCheck(0, 1, 0), EdgeCheck(0, 0, 1)}
+    assert {check.resolved_precision for check in checks} == {1.0, 0.0, None}  # None: Jedi resolved no edge
 
 def test_jedi_precision_needs_edges(tmp_path):
     write(tmp_path, {"m.py": "def f():\n    pass\n"})
