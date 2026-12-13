@@ -34,9 +34,9 @@ def load_tasks_jsonl(path: Path) -> list[Task]:
 
 
 def load_swe_gym(split: str = "train") -> list[Task]:
-    """All tasks of one SWE-Gym split from Hugging Face; other dataset columns are dropped."""
+    """All tasks of one SWE-Gym split from Hugging Face at SWE_GYM_REVISION; other dataset columns are dropped."""
     import datasets  # slow import (pyarrow, pandas), only needed here
 
     names = [field.name for field in fields(Task)]
-    rows = datasets.load_dataset(config.SWE_GYM_DATASET, split=split)
+    rows = datasets.load_dataset(config.SWE_GYM_DATASET, split=split, revision=config.SWE_GYM_REVISION)
     return [Task(**{name: row[name] for name in names}) for row in rows]

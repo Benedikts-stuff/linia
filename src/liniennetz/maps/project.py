@@ -13,9 +13,12 @@ def project_scores(scores: dict[str, float], graph: CodeGraph) -> dict[str, floa
 
 
 def survival(scores: dict[str, float], graph: CodeGraph) -> float:
-    """Share of the ids with a score > 0 that project_scores keeps; 1.0 without such ids (none lost)."""
+    """Share of the ids with a score > 0 that project_scores keeps.
+
+    0.0 without such ids: an empty selection keeps no station, so K3 picks anew for the task (Ruling 28).
+    """
     chosen = {nid: score for nid, score in scores.items() if score > 0}
-    return len(project_scores(chosen, graph)) / len(chosen) if chosen else 1.0
+    return len(project_scores(chosen, graph)) / len(chosen) if chosen else 0.0
 
 
 def bucket_commits(times: dict[str, int], n_buckets: int = N_BUCKETS) -> dict[str, str]:

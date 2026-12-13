@@ -26,17 +26,18 @@ from urllib.parse import urlsplit
 
 import jedi
 
-from liniennetz.config import CONDITIONS, K0_SUBSAMPLE, K4S_SUBSAMPLE, MAX_FIX_FUNCTIONS, SEED, SPLIT_SIZES
+from liniennetz.config import (CONDITIONS, K0_SUBSAMPLE, K4S_SUBSAMPLE, MAX_FIX_FUNCTIONS, SEED, SPLIT_SIZES,
+                               SWE_GYM_REVISION)
 from liniennetz.data.repos import CommitNotFound, checkout, commit_time, github_url
 from liniennetz.data.select import Selection, select_tasks, subsample, write_selection
 from liniennetz.data.tasks import Task, load_swe_gym, load_tasks_jsonl, save_tasks_jsonl
 from liniennetz.eval.gate import G0Result, g0_decision
 from liniennetz.eval.report import build_report
 from liniennetz.graph.resolve import EdgeCheck, jedi_edge_check
-from liniennetz.harness.agent import prompt_hash
-from liniennetz.harness.llm import ServerDown, engine_marker
+from liniennetz.harness.agent import prompt_hash, system_prompt
+from liniennetz.harness.llm import ServerDown, engine_marker, llama_token_counter
 from liniennetz.harness.log import RunLogger
-from liniennetz.pipeline import (MAP_KINDS, PAST_MAP, Meter, ServerCounter, Workdir, agreement, append_jsonl,
+from liniennetz.pipeline import (MAP_KINDS, PAST_MAP, Meter, Workdir, agreement, append_jsonl,
                                  build_k3_maps, build_map_file, build_task_graph, check_health, coverage_of_task,
                                  evaluate_run, label_target, load_context, logged_prompt, logged_result, make_client,
                                  named_sha256, preregistration_text, probe_tools, read_json, read_jsonl,
@@ -175,7 +176,7 @@ def cmd_maps(args: argparse.Namespace) -> int:
         _require(wd.labels_file, tasks, "Labels", "liniennetz labels")
     if args.kind == "K3":
         llm = make_client(args.server, _protocol(args), _effort(_effort_name(args)))
-        built = build_k3_maps(tasks, wd, args.cache, llm, ServerCounter(args.server), args.force)
+        built = build_k3_maps(tasks, wd, args.cache, llm, llama_token_counter(args.server), args.force)
     else:
         todo = [task for task in tasks if args.force or not wd.map_file(args.kind, task.instance_id).exists()]
         if args.kind == "K1":
@@ -200,7 +201,7 @@ def cmd_coverage(args: argparse.Namespace) -> int:
     _require(wd.labels_file, tasks, "Labels", "liniennetz labels")
     pool = load_tasks_jsonl(wd.pool_file)
     times = _commit_times([*pool, *tasks], args.cache)
-    count = ServerCounter(args.server)
+    count = llama_token_counter(args.server)
     rows = {}
     for done, task in enumerate(tasks, start=1):
         earlier = {p.instance_id for p in pool
@@ -263,7 +264,7 @@ def cmd_check_determinism(args: argparse.Namespace) -> int:
     tasks = round_robin(_split_tasks(wd, ("dev",)))[: args.n]
     _require_inputs(wd, {"K0": tasks})
     check_health(args.server)
-    count = ServerCounter(args.server)
+    count = llama_token_counter(args.server)
     llm = make_client(args.server, _protocol(args), _effort(_effort_name(args)))
     ctx = {task.instance_id: load_context(wd, args.cache, task, ()) for task in tasks}
     folders = [wd.root / "runs" / "determinism" / name for name in ("a", "b")]
@@ -282,13 +283,14 @@ def cmd_freeze(args: argparse.Namespace) -> int:
     path = wd.preregistration_file
     if path.exists() and not args.force:
         raise Refused(f"Vorregistrierung liegt schon vor ({path}); --force schreibt sie neu.")
+    _require_template()
     top = _git_top()
     _require_clean(top, ignore=path)
     for given in [*args.gguf, *args.attach, *([args.engine_config] if args.engine_config else [])]:
         if not given.exists():
             raise Refused(f"Nicht gefunden: {given}")
     _require_paths([wd.tasks_file(split) for split in _FROZEN_SPLITS], "Aufgabenlisten", "liniennetz select")
-    count = ServerCounter(args.server)
+    count = llama_token_counter(args.server)
     count(_COUNT_PROBE)
     props = server_props(args.server)
     print("SHA-256 der Modelldateien und Anhänge wird berechnet; bei großen Dateien dauert das Minuten.",
@@ -297,7 +299,8 @@ def cmd_freeze(args: argparse.Namespace) -> int:
             **{f"{split}_sha256": sha256_file(wd.tasks_file(split)) for split in _FROZEN_SPLITS},
             "model_sha256": named_sha256(args.gguf), "server_version": str(props.get("build_info") or "unbekannt"),
             "server_cmd": args.server_cmd, "tool_protocol": _protocol(args), "reasoning_effort": _effort_name(args),
-            "token_counter": f"server {count.endpoint}", "primary": args.primary, "workers": str(args.workers)}
+            "token_counter": f"server {count.endpoint}", "primary": args.primary, "workers": str(args.workers),
+            "swe_gym_revision": SWE_GYM_REVISION}
     if props.get("model_path"):
         meta["server_model_path"] = str(props["model_path"])
     if args.engine_config:
@@ -337,7 +340,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     logs = [wd.runs(args.split) / c / f"{task.instance_id}.jsonl" for c in conditions for task in chosen[c]]
     _prepare_logs(wd, args.split, logs, args.force)
     check_health(args.server)
-    count = ServerCounter(args.server)
+    count = llama_token_counter(args.server)
     count(_COUNT_PROBE)
     if frozen is not None:
         _check_counter(frozen, count.endpoint)
@@ -606,6 +609,16 @@ def _set_aside(folder: Path, tag: str) -> str:
     return f"den Ordner beiseitelegen, etwa `mv {folder} {folder}-{tag}`, dann neu starten."
 
 
+def _require_template() -> None:
+    """Refused unless the system prompt renders for K0 and for a map condition (Ruling 35): a template broken in the
+    dev pilot stops the freeze instead of the first test run."""
+    try:
+        system_prompt(_MAPLESS, None)
+        system_prompt("K4", "Karte: 0 Stationen, 0 Linien")
+    except ValueError as error:
+        raise Refused(f"Freeze verweigert: {error}") from None
+
+
 def _frozen(frozen: dict[str, str], key: str) -> str:
     if key not in frozen:
         raise Refused(f"Die Vorregistrierung hat keinen Eintrag {key}; neu einfrieren.")
@@ -726,14 +739,18 @@ def _print_sample(wd: Workdir, tasks: list[Task]) -> None:
 
 
 def _print_map_summary(wd: Workdir, tasks: list[Task]) -> None:
+    """Per kind the saved maps of tasks: how many, how many without stations (close to K0, Ruling 28), the smallest
+    and the mean number of stations, the most tokens; then the sources of the K1 maps."""
     rows, sources = [], Counter()
     for kind in MAP_KINDS:
         saved = [read_json(path) for task in tasks if (path := wd.map_file(kind, task.instance_id)).exists()]
         if kind == "K1":
             sources = Counter(m.get("source", "?") for m in saved)
-        stations = f"{mean(len(m['stations']) for m in saved):.1f}" if saved else "–"
-        rows.append([kind, str(len(saved)), stations, str(max(m["tokens"] for m in saved)) if saved else "–"])
-    print(_table(["Karte", "Karten", "Stationen (Mittel)", "Tokens (max)"], rows))
+        counts = [len(m["stations"]) for m in saved]
+        stations = [str(min(counts)), f"{mean(counts):.1f}"] if counts else ["–", "–"]
+        tokens = str(max(m["tokens"] for m in saved)) if saved else "–"
+        rows.append([kind, str(len(saved)), str(counts.count(0)), *stations, tokens])
+    print(_table(["Karte", "Karten", "ohne Stationen", "Stationen (min)", "Stationen (Mittel)", "Tokens (max)"], rows))
     if sources:
         print("K1-Quelle: " + ", ".join(f"{source} {n}" for source, n in sorted(sources.items())))
 

@@ -101,7 +101,7 @@ def prompt_hash() -> str:
 
 
 def run_task(task: Task, box: Toolbox, map_text: str | None, llm: LLMClient, logger: RunLogger, cfg: RunConfig,
-             count: TokenCounter) -> RunResult:
+             count: TokenCounter, meta: dict[str, Any] | None = None) -> RunResult:
     """Lets the model look for the functions to change for task, with the tools of box, until a limit or antworte.
 
     box serves this run only: its answer and map calls become the result. A step is one successful call of llm.
@@ -110,10 +110,14 @@ def run_task(task: Task, box: Toolbox, map_text: str | None, llm: LLMClient, log
     failed call is no step, and LLM_ERROR_LIMIT of them in a row end the run with error; ServerDown passes
     through at once, so the log has no result. A reply without a tool call gets a hint; the tool calls of a reply
     run in order up to the first final one. The log gets start, call, llm_error and tool events, then result.
+    The start event holds instance_id, condition, prompt_sha256, map_sha256 (SHA-256 of map_text, None without a
+    map) and the entries of meta, such as git_commit and git_dirty from run_condition (Ruling 35).
     """
     started = time.perf_counter()
     system = system_prompt(cfg.condition, map_text)
-    logger.event("start", instance_id=task.instance_id, condition=cfg.condition, prompt_sha256=prompt_hash())
+    map_sha256 = None if map_text is None else hashlib.sha256(map_text.encode("utf-8")).hexdigest()
+    logger.event("start", instance_id=task.instance_id, condition=cfg.condition, prompt_sha256=prompt_hash(),
+                 map_sha256=map_sha256, **(meta or {}))
     messages: list[dict[str, Any]] = [{"role": "system", "content": system},
                                       {"role": "user", "content": task.problem_statement}]
     tools = box.schemas()

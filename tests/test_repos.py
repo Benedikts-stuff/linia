@@ -1,3 +1,4 @@
+import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
@@ -72,16 +73,58 @@ def test_commit_missing_from_mirror_is_fetched_and_pinned(tmp_path):
         mirror = cache / "mirrors" / f"{tmp_path.name}__src.git"
         assert git_in(mirror, "rev-parse", f"refs/liniennetz/{third}") == third
 
+def read_a(url, commit, cache):
+    return show_file(url, commit, "a.py", cache)
+
 def test_unknown_commit(tmp_path):
+    # Ruling 19: show_file raises like checkout and commit_time; None only for an absent path or non-UTF-8 text.
     url, _ = make_repo(tmp_path)
     cache = tmp_path / "cache"
     unknown = "0123456789abcdef0123456789abcdef01234567"
-    assert show_file(url, unknown, "a.py", cache) is None
-    for call in (checkout, commit_time):
+    for call in (read_a, checkout, commit_time):
         with pytest.raises(CommitNotFound) as info:
             call(url, unknown, cache)
         assert url in str(info.value) and unknown in str(info.value)
     assert not list(cache.glob("trees/*"))
+
+def test_unreachable_remote_is_no_missing_commit(tmp_path):
+    # Ruling 19: a fetch that fails because the remote is out of reach (network, rights) says nothing about the
+    # commit, so it must neither exclude a task nor shrink its gold set.
+    url, first = make_repo(tmp_path)
+    cache, src = tmp_path / "cache", tmp_path / "src"
+    assert read_a(url, first, cache) == "x = 1\n"  # clones the mirror
+    (src / "a.py").write_text("x = 3\n")
+    git_in(src, "commit", "-qam", "three")
+    third = git_in(src, "rev-parse", "HEAD")
+    shutil.rmtree(src)  # the remote is gone, as without network
+    for call in (read_a, checkout, commit_time):
+        with pytest.raises(RuntimeError, match="nicht erreichbar") as info:
+            call(url, third, cache)
+        assert url in str(info.value) and third in str(info.value)
+    assert read_a(url, first, cache) == "x = 1\n"  # what the mirror holds stays readable
+    assert not list(cache.glob("trees/*"))
+
+def test_show_file_raises_for_a_git_failure_other_than_an_absent_path(tmp_path):
+    url, first = make_repo(tmp_path)
+    cache = tmp_path / "cache"
+    mirror = cache / "mirrors" / f"{tmp_path.name}__src.git"
+    # A local clone keeps the objects loose (a clone over file:// packs them), so one blob can be spoilt.
+    subprocess.run(["git", "clone", "-q", "--bare", str(tmp_path / "src"), str(mirror)], check=True,
+                   capture_output=True)
+    sha = git_in(mirror, "rev-parse", f"{first}:a.py")
+    blob = mirror / "objects" / sha[:2] / sha[2:]
+    blob.unlink()  # hard-linked to the object in src, which stays intact
+    blob.write_bytes(b"kaputt")
+    with pytest.raises(RuntimeError, match="is corrupt") as info:
+        read_a(url, first, cache)
+    assert f"{first}:a.py" in str(info.value)
+    assert show_file(url, first, "missing.py", cache) is None  # the commit and its tree are fine
+
+def test_absent_path_is_none_in_any_language_of_git(tmp_path, monkeypatch):
+    # In a German locale git says "Pfad 'x' existiert nicht in"; show_file must still see an absent path.
+    monkeypatch.setenv("LC_ALL", "de_DE.UTF-8")
+    url, first = make_repo(tmp_path)
+    assert show_file(url, first, "missing.py", tmp_path / "cache") is None
 
 def test_killed_mirror_clone_is_redone(tmp_path, monkeypatch):
     url, first = make_repo(tmp_path)

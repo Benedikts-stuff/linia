@@ -53,6 +53,8 @@ def test_antworte_ends_the_run():
 import time
 from pathlib import Path
 from types import SimpleNamespace
+import jedi.cache
+import parso.cache
 from liniennetz.config import OPEN_MAX_LINES, POSITION_SNAP_DEPTH, SEARCH_MAX_HITS, STATION_MAX_CODE_LINES
 from liniennetz.graph.build import build_graph
 from liniennetz.graph.model import CodeGraph, FunctionNode
@@ -253,6 +255,14 @@ def test_springe_lists_other_definitions_in_the_repo_with_jedi():
         "Fundstellen von OrderService:\nshop/service.py:4 class OrderService", False)
     assert springe(box, "json") == ("Keine Definition gefunden: json", False)  # standard library: not in the repo
     assert springe(box, "gibt_es_nicht") == ("Keine Definition gefunden: gibt_es_nicht", False)
+
+def test_a_new_toolbox_empties_the_caches_of_jedi_and_parso(monkeypatch):
+    # Ruling 35: what springe's Jedi search finds in a task must not depend on what earlier tasks parsed.
+    assert springe(make_box(False), "OrderService")[0].startswith("Fundstellen")  # a class: Jedi searches
+    assert parso.cache.parser_cache  # the search parsed modules of the fixture repo
+    monkeypatch.setitem(jedi.cache._time_caches, "test", {"key": (float("inf"), "value")})
+    make_box(False)
+    assert parso.cache.parser_cache == {} and jedi.cache._time_caches["test"] == {}
 
 def test_springe_finds_dotted_class_names_also_from_a_relative_repo_root(monkeypatch):
     monkeypatch.chdir(FIX.parent)

@@ -26,4 +26,5 @@ CI_LEVEL = 0.90
 G0_FULL, G0_REDUCED, G0_STOP, G0_HARD = 7.5, 4.5, 2.0, 15.0
 SEED = 0
 SWE_GYM_DATASET = "SWE-Gym/SWE-Gym"
+SWE_GYM_REVISION = "bb94ed9e39bbeb96a7fcbfb533b80f25a7fd59cb"  # Hub commit of the dataset (Ruling 26)
 CONDITIONS = ("K0", "K1", "K3", "K4", "K4s")

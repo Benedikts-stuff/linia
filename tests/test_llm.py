@@ -202,6 +202,48 @@ def test_token_counter_names_tokenize_and_passes_other_http_errors_on(serve):
     caught.value.close()
     assert caught.value.code == 500 and broken.endpoint is None
 
+# Ruling 27: the budget check counts before each chat, so an engine restart hits the token counter first. Like the
+# client it raises ServerDown, opening with the client's words, so that the run ends with exit code 2.
+
+def test_token_counter_reports_an_unreachable_server_as_server_down():
+    url = closed_port_url()
+    with pytest.raises(ServerDown, match="^Server nicht erreichbar") as caught:
+        llama_token_counter(url)("a b")
+    assert f"{url}/tokenize" in str(caught.value)
+
+def test_token_counter_reports_a_timeout_as_server_down(serve, monkeypatch):
+    def late(method, path, body):
+        stub.release.wait(5)
+        return 200, {"tokens": [1, 2]}
+    stub = serve(late)
+    monkeypatch.setattr(llm_mod, "_COUNT_TIMEOUT", 0.2)
+    with pytest.raises(ServerDown, match="^Server nicht erreichbar"):
+        llama_token_counter(stub.url)("a b")
+
+@pytest.mark.parametrize("status", [502, 503, 504])
+def test_token_counter_reports_an_unready_server_as_server_down(serve, status):
+    stub = serve(lambda method, path, body: (status, {"error": "Engine startet neu"}))
+    with pytest.raises(ServerDown, match=rf"^Server nicht bereit \(HTTP {status}\)") as caught:
+        llama_token_counter(stub.url)("a b")
+    assert f"{stub.url}/tokenize" in str(caught.value) and len(stub.requests) == 1
+
+def test_token_counter_with_strata_reports_an_unready_server_as_server_down(serve):
+    def strata(method, path, body):
+        return (404, {"error": "Not Found"}) if path == "/tokenize" else (503, {"error": "Engine startet neu"})
+    stub = serve(strata)
+    count = llama_token_counter(stub.url)
+    with pytest.raises(ServerDown, match=r"^Server nicht bereit \(HTTP 503\)"):
+        count("a b")
+    assert count.endpoint == stub.url + "/v1/messages/count_tokens"  # the 404 still switches
+
+@pytest.mark.parametrize("status", [400, 500])
+def test_token_counter_passes_other_http_errors_on(serve, status):
+    stub = serve(lambda method, path, body: (status, {"error": "kaputt"}))
+    with pytest.raises(urllib.error.HTTPError) as caught:
+        llama_token_counter(stub.url)("a b")
+    caught.value.close()
+    assert caught.value.code == status
+
 def test_engine_marker_joins_start_and_engine_generation(serve):
     answers = {"/v1/status": {"started": "2026-12-13T04:00:00", "uptime_s": 7}, "/metrics": {"engine": {"gen": 3}}}
     stub = serve(lambda method, path, body: (200, answers[path]))

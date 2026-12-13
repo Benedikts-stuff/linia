@@ -240,6 +240,45 @@ def test_run_condition_runs_a_log_of_another_prompt_again(tmp_path, monkeypatch)
     assert pipeline.logged_prompt(log) == prompt_hash() != old
     assert run_condition("K4", [task], context(), FakeLLM([]), tmp_path, words)[0]["status"] == "ok"  # kept now
 
+def test_run_condition_logs_the_code_version_and_the_map_hash(tmp_path, monkeypatch):
+    # Ruling 35: a log names the liniennetz commit it was made with, also on dev where no freeze stamps it.
+    monkeypatch.setattr(pipeline, "code_version", lambda: {"git_commit": "c0ffee", "git_dirty": True})
+    task, ctx = Task("t1", "o/shop", "c", ISSUE, ""), context()
+    run_condition("K4", [task], ctx, FakeLLM([reply_tool("antworte", {"funktionen": ["apply_discount"]})]), tmp_path,
+                  words)
+    start = json.loads((tmp_path / "K4" / "t1.jsonl").read_text().splitlines()[0])
+    text = ctx["t1"].maps["K4"].to_text(ctx["t1"].graph)
+    assert (start["git_commit"], start["git_dirty"]) == ("c0ffee", True)
+    assert start["map_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+
+def git_repo(path, files):
+    """A git repo at path with files ({name: text}) committed; returns the commit."""
+    path.mkdir()
+    git(path, "init", "-q")
+    for name, text in files.items():
+        (path / name).write_text(text)
+    return commit_all(path, "Code")
+
+def test_code_version_names_head_and_uncommitted_changes(tmp_path):
+    clean = git_repo(tmp_path / "clean", {"code.py": "x = 1\n"})
+    edited = git_repo(tmp_path / "edited", {"code.py": "x = 1\n"})
+    (tmp_path / "edited" / "code.py").write_text("x = 2\n")
+    untracked = git_repo(tmp_path / "untracked", {"code.py": "x = 1\n"})
+    (tmp_path / "untracked" / "notiz.txt").write_text("offen")
+    (tmp_path / "plain").mkdir()
+    assert pipeline.code_version(tmp_path / "clean") == {"git_commit": clean, "git_dirty": False}
+    assert pipeline.code_version(tmp_path / "edited") == {"git_commit": edited, "git_dirty": True}
+    assert pipeline.code_version(tmp_path / "untracked") == {"git_commit": untracked, "git_dirty": True}
+    assert pipeline.code_version(tmp_path / "plain") == {"git_commit": None, "git_dirty": None}
+
+def test_code_version_is_read_once_per_process(tmp_path):
+    # The code that runs is the code imported at the start, even if the checkout changes during a long run.
+    commit = git_repo(tmp_path / "repo", {"code.py": "x = 1\n"})
+    assert pipeline.code_version(tmp_path / "repo") == {"git_commit": commit, "git_dirty": False}
+    (tmp_path / "repo" / "code.py").write_text("x = 2\n")
+    commit_all(tmp_path / "repo", "Fix", day=2)
+    assert pipeline.code_version(tmp_path / "repo") == {"git_commit": commit, "git_dirty": False}
+
 def test_probe_tools_counts_a_failed_call_as_invalid():
     assert probe_tools(FakeLLM([RuntimeError("HTTP 500"), reply_tool("suche", {"text": "x"})]), n=2) == (1, 2)
     errors = []
@@ -356,6 +395,23 @@ def test_k3_picks_per_time_bucket_and_anew_when_stations_are_lost(tmp_path):
     (wd.map_file("K3", "t3")).unlink()
     assert build_k3_maps(tasks, wd, cache, FakeLLM([]), words) == 1  # summaries and picks come from their files
 
+def test_k3_picks_anew_for_a_task_whose_bucket_selection_is_empty(tmp_path):
+    # Ruling 28: an empty pick for the bucket used to give its tasks maps without stations, close to K0.
+    cache, (commit,) = make_mirror(tmp_path)
+    wd, task = Workdir(tmp_path / "work"), Task("t1", "o/shop", commit, ISSUE, "")
+    tree = pipeline.checkout(pipeline.github_url(task.repo), commit, cache)
+    write_json(wd.graph_file("t1"), build_graph(tree).to_json())
+    summaries = [LLMReply("Eine Datei des Shops.", (), 10, 2)] * 5  # one per file with functions
+    no_list = LLMReply("Am wichtigsten sind die Funktionen zum Bestellen.", (), 10, 2)  # also after the hint
+    picks = LLMReply('["shop/api.py::create_order", "shop/pricing.py::apply_discount"]', (), 10, 2)
+    llm = FakeLLM([*summaries, no_list, no_list, picks])
+    assert build_k3_maps([task], wd, cache, llm, words) == 1 and len(llm.calls) == 8
+    assert pipeline.read_json(wd.selection_file("o/shop", commit))["scores"] == {}  # the bucket's pick
+    [record] = [r for r in pipeline.read_jsonl(wd.build_file("K3")) if r["step"] == "map"]
+    assert (record["survival"], record["reselected"], record["stations"]) == (0.0, True, 2)
+    assert [s.node_id for s in wd.map("K3", "t1").stations] == ["shop/api.py::create_order",
+                                                                "shop/pricing.py::apply_discount"]
+
 # --- CLI ---
 
 def workdir_with_tasks(root, splits=("dev", "test", "reserve_a", "reserve_b")):
@@ -364,6 +420,21 @@ def workdir_with_tasks(root, splits=("dev", "test", "reserve_a", "reserve_b")):
     for split in splits:
         save_tasks_jsonl([Task(f"{split}-1", "o/shop", "c" * 40, ISSUE, "")], wd.tasks_file(split))
     return wd
+
+def test_maps_summary_counts_the_maps_without_stations(tmp_path, capsys):
+    # Ruling 28: per kind the maps without stations (close to K0) and the smallest and mean number of stations.
+    wd, g = workdir_with_tasks(tmp_path / "work", splits=("dev", "test", "reserve_a")), build_graph(FIX)
+    full, empty = build_map("K1", SCORES, g, words, budget=10_000), build_map("K1", {}, g, words)
+    for iid, m, tokens in (("dev-1", full, 120), ("test-1", empty, 9), ("reserve_a-1", full, 110)):
+        write_json(wd.graph_file(iid), g.to_json())
+        write_json(wd.map_file("K1", iid), {**m.to_json(), "tokens": tokens, "source": "aider", "map_tokens": 3000})
+    assert main(["--work", str(wd.root), "maps", "--kind", "K1"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "Karten K1: 0 gebaut, 3 schon vorhanden."
+    assert out[1:5] == ["| Karte | Karten | ohne Stationen | Stationen (min) | Stationen (Mittel) | Tokens (max) |",
+                        "| --- | ---: | ---: | ---: | ---: | ---: |",
+                        "| K1 | 3 | 1 | 0 | 3.3 | 120 |",
+                        "| K3 | 0 | 0 | – | – | – |"]
 
 def test_probe_tools_survives_server_errors_and_names_the_first(server, capsys):
     stub = server(probe=(500, {"error": {"message": "Failed to parse tool call", "type": "server_error"}}))
@@ -484,9 +555,11 @@ def test_run_on_dev_runs_logs_of_another_prompt_again_and_force_runs_all(tmp_pat
     assert main([*run, "--force"]) == 0 and stub.chats == 3  # e.g. after a harness change, which the hash misses
     assert "--force: 1 Protokolle gelöscht" in capsys.readouterr().out
 
-@pytest.fixture
-def frozen(tmp_path, monkeypatch, server):
-    """A git repo as working directory with a work dir (ignored) frozen by freeze against a stand-in server."""
+def freezable(tmp_path, monkeypatch, server):
+    """A git repo as working directory with a work dir (ignored), files to hash and a stand-in server.
+
+    Returns the repo, the work dir, the server, the repo's commit, the freeze command line and tmp_path.
+    """
     repo = tmp_path / "repo"
     repo.mkdir()
     git(repo, "init", "-q")
@@ -511,8 +584,25 @@ def frozen(tmp_path, monkeypatch, server):
     args = ["--work", "work", "--server", stub.url, "freeze", "--gguf", str(tmp_path / "trunk.gguf"), "--gguf",
             str(tmp_path / "pack"), "--server-cmd", "rig/start-strata.sh", "--engine-config",
             str(tmp_path / "strata.json"), "--attach", str(tmp_path / "record")]
-    assert main(args) == 0
     return {"repo": repo, "wd": wd, "stub": stub, "commit": commit, "args": args, "tmp": tmp_path}
+
+@pytest.fixture
+def frozen(tmp_path, monkeypatch, server):
+    """freezable, frozen by freeze."""
+    setup = freezable(tmp_path, monkeypatch, server)
+    assert main(setup["args"]) == 0
+    return setup
+
+def test_freeze_with_a_broken_template_fails_before_writing_anything(tmp_path, monkeypatch, server, capsys):
+    # Ruling 35: a template broken in the dev pilot must stop the freeze, not the first test run.
+    setup = freezable(tmp_path, monkeypatch, server)
+    broken = tmp_path / "system.md"
+    broken.write_text(agent._PROMPT_FILE.read_text(encoding="utf-8").replace("{karte}", "{Karte}"), encoding="utf-8")
+    monkeypatch.setattr(agent, "_PROMPT_FILE", broken)
+    assert main(setup["args"]) == 1
+    err = capsys.readouterr().err
+    assert err.startswith("Freeze verweigert: Prompt-Vorlage") and "Der Platzhalter {karte}" in err
+    assert not setup["wd"].preregistration_file.exists()
 
 def test_freeze_writes_the_preregistration(frozen):
     tmp, wd = frozen["tmp"], frozen["wd"]
@@ -526,7 +616,7 @@ def test_freeze_writes_the_preregistration(frozen):
         "engine_config_sha256": sha("strata.json"), "attachments_sha256": f"record={sha('record')}",
         "server_version": "b5000-abc123", "server_model_path": "/m/qwen4.gguf", "server_cmd": "rig/start-strata.sh",
         "tool_protocol": "native", "reasoning_effort": "off", "token_counter": f"server {frozen['stub'].url}/tokenize",
-        "primary": "all", "workers": "1"}
+        "primary": "all", "workers": "1", "swe_gym_revision": "bb94ed9e39bbeb96a7fcbfb533b80f25a7fd59cb"}
     assert "## Entscheidungsregel G0" in wd.preregistration_file.read_text()
 
 def test_freeze_refuses_a_dirty_tree_and_does_not_overwrite(frozen, capsys):

@@ -7,10 +7,12 @@ runbook step can be resumed; the CLI runs them, those for graphs, labels and map
 from __future__ import annotations
 
 import fcntl
+import functools
 import hashlib
 import json
 import os
 import re
+import subprocess
 import time
 import urllib.error
 import urllib.request
@@ -47,9 +49,9 @@ PAST_MAP = "K4-Vergangenheit"  # K4 fed only by tasks with an earlier base commi
 _MAPLESS = "K0"
 _PROBE_REQUEST = "Suche nach dem Text compute_total mit dem Werkzeug suche."
 _PROBE_TOOL = "suche"
-_SERVER_DOWN_STATUS = frozenset({502, 503, 504})
 _HTTP_TIMEOUT = 10.0  # seconds for /health and /props
 _ENTRY = re.compile(r"- (\w+): (.*)")
+_CODE_ROOT = Path(__file__).resolve().parent  # inside the liniennetz checkout
 
 
 @dataclass(frozen=True)
@@ -90,11 +92,12 @@ def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext]
     so after an abort or a prompt change the task starts afresh, while a kept log gives its result without a new run.
     ServerDown deletes the log of its task and passes on; with workers > 1 (threads) the tasks not yet started are
     cancelled. With marker, marker() is read before and after each run: two values that are not None and differ mean
-    that the engine restarted during the task, which counts as ServerDown.
+    that the engine restarted during the task, which counts as ServerDown. The start event of a run also names the
+    liniennetz code it ran with (code_version) and the SHA-256 of its map text (Ruling 35).
     """
     folder = outdir / condition
     chosen = tasks if limit is None else tasks[:limit]
-    prompt = prompt_hash()
+    prompt, meta = prompt_hash(), code_version()
     for task in chosen:
         log = folder / f"{task.instance_id}.jsonl"
         if log.exists() and not (RunLogger.finished(log) and logged_prompt(log) == prompt):
@@ -102,7 +105,7 @@ def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext]
 
     def one(task: Task) -> dict:
         return _run_one(condition, task, ctx[task.instance_id], llm, folder / f"{task.instance_id}.jsonl", count,
-                        marker)
+                        marker, meta)
 
     if workers <= 1:
         return [one(task) for task in chosen]
@@ -115,7 +118,7 @@ def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext]
 
 
 def _run_one(condition: str, task: Task, context: TaskContext, llm: LLMClient, log: Path, count: TokenCounter,
-             marker: Callable[[], str | None] | None) -> dict:
+             marker: Callable[[], str | None] | None, meta: dict[str, Any]) -> dict:
     if RunLogger.finished(log):
         result = logged_result(log)
     else:
@@ -124,7 +127,7 @@ def _run_one(condition: str, task: Task, context: TaskContext, llm: LLMClient, l
         map_text = None if m is None else m.to_text(context.graph)
         before = marker() if marker else None
         try:
-            result = run_task(task, box, map_text, llm, RunLogger(log), RunConfig(condition), count)
+            result = run_task(task, box, map_text, llm, RunLogger(log), RunConfig(condition), count, meta)
             after = marker() if marker else None
             if before is not None and after is not None and before != after:
                 raise ServerDown("Engine während der Aufgabe neu gestartet")
@@ -132,6 +135,30 @@ def _run_one(condition: str, task: Task, context: TaskContext, llm: LLMClient, l
             log.unlink(missing_ok=True)
             raise
     return evaluate_run(result, context.labels, context.root, context.graph)
+
+
+def code_version(root: Path = _CODE_ROOT) -> dict[str, Any]:
+    """git_commit (HEAD) and git_dirty (git status shows changes, untracked files included) of the git checkout at
+    root, by default the one this code lies in; both None outside a git checkout.
+
+    Read once per process and root: the code that runs is the code imported at the start, even if the checkout
+    changes during a long run.
+    """
+    commit, dirty = _git_state(root.resolve())
+    return {"git_commit": commit, "git_dirty": dirty}
+
+
+@functools.cache
+def _git_state(root: Path) -> tuple[str | None, bool | None]:
+    try:
+        head = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True)
+        status = subprocess.run(["git", "-C", str(root), "--no-optional-locks", "status", "--porcelain"],
+                                capture_output=True, text=True)
+    except OSError:  # git is not installed
+        return None, None
+    if head.returncode != 0 or status.returncode != 0:
+        return None, None
+    return head.stdout.strip(), bool(status.stdout.strip())
 
 
 def logged_result(log: Path) -> RunResult:
@@ -244,31 +271,6 @@ def make_client(server: str, tool_protocol: str = "native", reasoning_effort: st
     """Client of the server (without /v1); with the text protocol wrapped in TextToolAdapter."""
     client = OpenAIClient(f"{server}/v1", reasoning_effort=reasoning_effort)
     return TextToolAdapter(client) if tool_protocol == "text" else client
-
-
-class ServerCounter:
-    """llama_token_counter of the server, whose failures to reach the server raise ServerDown.
-
-    Inside a run the counter estimates the context, so an outage there must end the run like a failed call.
-    """
-
-    def __init__(self, server: str) -> None:
-        self._count = llama_token_counter(server)
-
-    @property
-    def endpoint(self) -> str | None:
-        return self._count.endpoint
-
-    def __call__(self, text: str) -> int:
-        try:
-            return self._count(text)
-        except urllib.error.HTTPError as error:
-            error.close()
-            if error.code in _SERVER_DOWN_STATUS:
-                raise ServerDown(f"Tokenzähler: HTTP {error.code}") from error
-            raise
-        except OSError as error:  # refused, timed out
-            raise ServerDown(f"Tokenzähler: Server nicht erreichbar: {error}") from error
 
 
 def check_health(server: str) -> None:
@@ -508,8 +510,8 @@ def _write_text(path: Path, text: str) -> None:
 def task_fixes(task: Task, cache: Path) -> set[str]:
     """Fix functions of task: its patch read against the touched Python files at its base commit.
 
-    Raises CommitNotFound for a base commit that cannot be fetched, so it never looks like a task without fix
-    functions.
+    Raises CommitNotFound for a base commit the remote does not have, and RuntimeError if git fails otherwise (the
+    remote out of reach, a broken mirror), so a task never looks as if it had fewer fix functions or none.
     """
     url = github_url(task.repo)
     commit_time(url, task.base_commit, cache)  # clones the mirror and fetches the commit, or raises
@@ -558,7 +560,7 @@ def build_map_file(kind: str, task: Task, wd: Workdir, cache: Path, server: str)
 
     The map text is cut to the budget with the server's token counter. A K1 map also names its source and budget.
     """
-    count = ServerCounter(server)
+    count = llama_token_counter(server)
     iid = task.instance_id
     graph = wd.graph(iid)
     start = time.perf_counter()
@@ -608,8 +610,9 @@ def build_k3_maps(tasks: list[Task], wd: Workdir, cache: Path, llm: LLMClient, c
 
     Per repo the model sums up the files once, at the middle commit of the base commits of the repo's tasks, and
     picks stations once per time bucket of these commits (bucket_commits), at the bucket's reference commit. A task
-    gets the stations of its bucket, projected onto its graph; if less than MIN_SURVIVAL of them survive, the model
-    picks anew for this task from the same summaries. Summaries and picks are saved, so a new start reuses them.
+    gets the stations of its bucket, projected onto its graph; if less than MIN_SURVIVAL of them survive (none of an
+    empty pick, Ruling 28), the model picks anew for this task from the same summaries. Summaries and picks are saved,
+    so a new start reuses them.
     """
     built = 0
     for repo in sorted({task.repo for task in tasks}):

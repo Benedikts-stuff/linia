@@ -184,9 +184,12 @@ def test_g0_reason_of_the_hard_path():
     assert res.reason.endswith("über 0, K4 vor K3 um 3.0 Punkte")
 
 def test_g0_tie_with_the_llm_map_is_not_ahead():
+    # Ruling 29: a tie blocks weiter like an LLM map ahead, and the reason asks for the Mischform check.
     k4 = [i < 200 for i in range(N)]
     res = g0_decision(k4, K1, k4, HARD)
-    assert (res.verdict, res.diff_vs_llm) == ("grauzone", 0.0) and "LLM-Karte vorn" not in res.reason
+    assert (res.verdict, res.diff_vs_llm) == ("grauzone", 0.0)
+    assert res.reason == ("kein Kriterium für weiter, weiter-angepasst oder stopp erfüllt; "
+                          "K4 nicht vor K3: Mischform prüfen")
 
 def test_g0_stopp_needs_the_hard_cases_below_10_points():
     k1, hard, k3 = [100 <= i < 260 for i in range(N)], [i < 100 for i in range(N)], [i < 150 for i in range(N)]

@@ -66,9 +66,18 @@ def run_k4(tmp_path, replies, **cfg):
     res = run_task(TASK, make_box(), "KARTE", llm, RunLogger(log), RunConfig("K4", **cfg), words)
     return res, llm, events(log)
 
-def test_log_starts_with_instance_condition_and_prompt_hash(tmp_path):
+def test_log_starts_with_instance_condition_prompt_hash_and_map_hash(tmp_path):
     _, _, log = run_k4(tmp_path, [reply_tool("antworte", ANSWER)])
-    assert log[0] == {"kind": "start", "instance_id": "t1", "condition": "K4", "prompt_sha256": prompt_hash()}
+    assert log[0] == {"kind": "start", "instance_id": "t1", "condition": "K4", "prompt_sha256": prompt_hash(),
+                      "map_sha256": hashlib.sha256("KARTE".encode()).hexdigest()}
+
+def test_start_event_takes_the_run_meta_and_has_no_map_hash_without_a_map(tmp_path):
+    # Ruling 35: the log names the code it was made with (run_condition passes it) and the map text the run saw.
+    log = tmp_path / "r.jsonl"
+    run_task(TASK, make_box(False), None, FakeLLM([reply_tool("antworte", ANSWER)]), RunLogger(log),
+             RunConfig("K0"), words, {"git_commit": "c0ffee", "git_dirty": True})
+    assert events(log)[0] == {"kind": "start", "instance_id": "t1", "condition": "K0", "prompt_sha256": prompt_hash(),
+                              "map_sha256": None, "git_commit": "c0ffee", "git_dirty": True}
 
 def test_call_event_logs_meta_unchanged(tmp_path):
     _, _, log = run_k4(tmp_path, [replace(reply_tool("antworte", ANSWER), meta={"cached_tokens": 7})])

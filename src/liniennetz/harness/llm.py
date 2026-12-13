@@ -242,7 +242,7 @@ class ServerTokenCounter:
     def _request(self, text: str) -> int:
         if self.endpoint != self._strata_url:
             try:
-                tokens = _post_json(self._tokenize_url, {"content": text})["tokens"]
+                tokens = _count_post(self._tokenize_url, {"content": text})["tokens"]
             except urllib.error.HTTPError as error:
                 if error.code != 404:
                     raise
@@ -259,7 +259,7 @@ class ServerTokenCounter:
         """Tokens of a request with text as its only message, thinking off, as Strata renders it."""
         request = {"model": "qwen4", "messages": [{"role": "user", "content": text}],
                    "thinking": {"type": "disabled"}}
-        return _post_json(self._strata_url, request)["input_tokens"]
+        return _count_post(self._strata_url, request)["input_tokens"]
 
 
 def llama_token_counter(server_url: str) -> ServerTokenCounter:
@@ -268,9 +268,28 @@ def llama_token_counter(server_url: str) -> ServerTokenCounter:
     It counts with llama-server's POST /tokenize. If that answers 404, it counts with Strata for the rest
     of its life: POST /v1/messages/count_tokens counts a whole request, so a text costs the tokens of a
     request with it minus those of the same request with "" (asked once). "" counts 0 without a request,
-    and counts are cached per text.
+    and counts are cached per text. As in OpenAIClient, an unreachable server (refused, timed out) and HTTP
+    502, 503 and 504 raise ServerDown; other HTTP errors pass on as urllib.error.HTTPError.
     """
     return ServerTokenCounter(server_url)
+
+
+def _count_post(url: str, payload: dict) -> dict:
+    """_post_json, but an unreachable server and HTTP 502, 503 and 504 raise ServerDown (Ruling 27).
+
+    Other HTTP errors pass on, so that a 404 of /tokenize can switch the counter to Strata.
+    """
+    try:
+        return _post_json(url, payload)
+    except urllib.error.HTTPError as error:  # before URLError: an HTTPError is a URLError with a status
+        if error.code not in _SERVER_DOWN_STATUS:
+            raise
+        error.close()
+        raise ServerDown(f"Server nicht bereit (HTTP {error.code}) beim Zählen der Tokens über {url}: "
+                         f"{error.reason}") from error
+    except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
+        cause = error.reason if isinstance(error, urllib.error.URLError) else error
+        raise ServerDown(f"Server nicht erreichbar beim Zählen der Tokens über {url}: {cause}") from error
 
 
 def engine_marker(server_url: str) -> str | None:

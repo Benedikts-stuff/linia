@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import jedi
+import jedi.cache
 
 from liniennetz.config import MAX_ANSWER_FUNCTIONS, OPEN_MAX_LINES, SEARCH_MAX_HITS, STATION_MAX_CODE_LINES
 from liniennetz.graph.model import CodeGraph, FunctionNode
@@ -75,10 +76,15 @@ class ToolError(Exception):
 
 
 class Toolbox:
-    """The tools of one run on the repo at repo_root; m and tracker are None without a map (K0)."""
+    """The tools of one run on the repo at repo_root; m and tracker are None without a map (K0).
+
+    Creating one empties Jedi's process-wide caches (Ruling 35), so springe in a task does not depend on what
+    earlier tasks of the process parsed.
+    """
 
     def __init__(self, repo_root: Path, graph: CodeGraph, m: StationMap | None,
                  tracker: PositionTracker | None) -> None:
+        jedi.cache.clear_time_caches(delete_all=True)  # delete_all: parso's parser cache too
         # absolute also for Jedi: under a relative project path jedi 0.20.2 raises KeyError for dotted names
         self._root = repo_root.resolve()
         self._graph = graph

@@ -124,9 +124,10 @@ def test_budget_below_the_header_gives_a_map_without_stations():
     m = build_map("K4", SCORES, build_graph(FIX), words, budget=1)
     assert (m.stations, m.lines) == ([], [])
 
-def test_survival_without_chosen_ids_is_one():
+def test_survival_without_chosen_ids_is_zero():
+    # Ruling 28: an empty selection keeps no station, so K3 picks anew instead of drawing a map without stations.
     g = build_graph(FIX)
-    assert survival({}, g) == survival({"shop/api.py::create_order": 0.0}, g) == 1.0
+    assert survival({}, g) == survival({"shop/api.py::create_order": 0.0}, g) == 0.0
 
 def test_bucket_commits_gives_the_rest_to_the_first_buckets():
     times = {"g": 7, "f": 6, "e": 5, "d": 4, "c": 3, "b": 2, "a": 1}

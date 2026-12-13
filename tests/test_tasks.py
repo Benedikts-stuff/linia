@@ -27,14 +27,15 @@ def test_truncate_to_tokens_keeps_whole_lines():
     assert truncate_to_tokens("a b\nc d\ne f", 4, words) == "a b\nc d"
 
 def test_load_swe_gym_maps_dataset_rows(monkeypatch):
+    # Ruling 26: always the pinned revision, so that the RIG rebuilds the same split lists.
     calls = []
-    def load_dataset(name, split):
-        calls.append((name, split))
+    def load_dataset(name, split, revision=None):
+        calls.append((name, split, revision))
         return [{"instance_id": "o__r-1", "repo": "o/r", "base_commit": "abc123", "problem_statement": "Issue",
                  "patch": "diff --git a/x b/x", "test_patch": "diff --git a/t b/t", "hints_text": ""}]
     monkeypatch.setitem(sys.modules, "datasets", types.SimpleNamespace(load_dataset=load_dataset))
     assert load_swe_gym() == [Task("o__r-1", "o/r", "abc123", "Issue", "diff --git a/x b/x")]
-    assert calls == [("SWE-Gym/SWE-Gym", "train")]
+    assert calls == [("SWE-Gym/SWE-Gym", "train", "bb94ed9e39bbeb96a7fcbfb533b80f25a7fd59cb")]
 
 def test_truncate_to_tokens_returns_fitting_text_unchanged():
     assert truncate_to_tokens("a\n\nb\n", 5, words) == "a\n\nb\n"

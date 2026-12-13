@@ -16,10 +16,11 @@ from contextlib import contextmanager
 from pathlib import Path
 
 _MARKER = ".liniennetz-ok"
+_ABSENT_PATH = ("does not exist in", "exists on disk, but not in")  # git show of a path absent at the commit
 
 
 class CommitNotFound(LookupError):
-    """The commit is neither in the mirror nor fetchable from the remote."""
+    """The remote is reachable but has no such commit: it is neither in the mirror nor fetchable."""
 
 
 def github_url(repo: str) -> str:
@@ -29,7 +30,8 @@ def github_url(repo: str) -> str:
 def checkout(repo_url: str, commit: str, cache_dir: Path) -> Path:
     """Work tree of repo_url at commit; a real git checkout, since Aider maps only tracked files.
 
-    Raises CommitNotFound if the commit is not in the repo.
+    Raises CommitNotFound if the commit is not in the repo, and RuntimeError if git fails otherwise, e.g. for a
+    commit missing from the mirror while the remote is out of reach.
     """
     tree = cache_dir / "trees" / f"{_slug(repo_url)}@{commit[:12]}"
     marker = tree / _MARKER
@@ -48,14 +50,17 @@ def checkout(repo_url: str, commit: str, cache_dir: Path) -> Path:
 
 
 def show_file(repo_url: str, commit: str, path: str, cache_dir: Path) -> str | None:
-    """Text of path at commit; None if the commit or the file is missing or the file is not UTF-8."""
-    try:
-        mirror = _mirror_with(repo_url, commit, cache_dir)
-    except CommitNotFound:
-        return None
+    """Text of path at commit; None only if path is absent at commit or the file is not UTF-8.
+
+    Raises CommitNotFound and RuntimeError like checkout, and RuntimeError for any other failure of git show (such
+    as a corrupt object), so a failure never looks like a file that is not there.
+    """
+    mirror = _mirror_with(repo_url, commit, cache_dir)
     result = _run_git("--git-dir", mirror, "show", f"{commit}:{path}")
     if result.returncode != 0:
-        return None
+        if any(text in _stderr(result) for text in _ABSENT_PATH):
+            return None
+        raise RuntimeError(f"git show {commit}:{path} in {mirror} fehlgeschlagen: {_stderr(result)}")
     try:
         return result.stdout.decode("utf-8")
     except UnicodeDecodeError:
@@ -63,7 +68,7 @@ def show_file(repo_url: str, commit: str, path: str, cache_dir: Path) -> str | N
 
 
 def commit_time(repo_url: str, commit: str, cache_dir: Path) -> int:
-    """Committer time of commit as Unix time. Raises CommitNotFound like checkout."""
+    """Committer time of commit as Unix time. Raises CommitNotFound and RuntimeError like checkout."""
     mirror = _mirror_with(repo_url, commit, cache_dir)
     return int(_git("--git-dir", mirror, "show", "-s", "--format=%ct", commit))
 
@@ -75,7 +80,11 @@ def _slug(repo_url: str) -> str:
 
 
 def _mirror_with(repo_url: str, commit: str, cache_dir: Path) -> Path:
-    """Bare mirror of repo_url that holds commit; a commit missing from it is fetched once."""
+    """Bare mirror of repo_url that holds commit; a commit missing from it is fetched once.
+
+    If the fetch does not bring the commit, git ls-remote probes the remote: CommitNotFound if it answers,
+    RuntimeError if it is out of reach too (network, rights), since then nothing is known about the commit.
+    """
     mirror = cache_dir / "mirrors" / f"{_slug(repo_url)}.git"
     with _locked(cache_dir, mirror.name):
         if not mirror.exists():
@@ -83,6 +92,10 @@ def _mirror_with(repo_url: str, commit: str, cache_dir: Path) -> Path:
         if not _has_commit(mirror, commit):
             fetch = _run_git("--git-dir", mirror, "fetch", "origin", commit)
             if not _has_commit(mirror, commit):
+                probe = _run_git("--git-dir", mirror, "ls-remote", "origin", "HEAD")
+                if probe.returncode != 0:
+                    raise RuntimeError(f"Remote {repo_url} nicht erreichbar, Commit {commit} fehlt im Spiegel: "
+                                       f"git fetch: {_stderr(fetch)}; git ls-remote: {_stderr(probe)}")
                 raise CommitNotFound(f"Commit {commit} nicht in {repo_url} gefunden, "
                                      f"auch nicht per git fetch: {_stderr(fetch)}")
             # Outside all branches and tags: pin it, or gc may prune it.
@@ -117,7 +130,8 @@ def _locked(cache_dir: Path, name: str) -> Iterator[None]:
 
 def _run_git(*args: str | Path) -> subprocess.CompletedProcess[bytes]:
     # GIT_TERMINAL_PROMPT=0: fail instead of waiting for a password (e.g. a repo that is gone).
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0"}
+    # LC_ALL=C: messages in English, whatever the user's locale, since show_file reads them (_ABSENT_PATH).
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
     return subprocess.run(["git", *map(str, args)], capture_output=True, env=env)
 
 
