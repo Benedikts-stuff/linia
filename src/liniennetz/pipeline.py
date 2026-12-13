@@ -16,7 +16,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -99,8 +99,10 @@ def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext]
     if it is finished and its run used the current prompt (prompt_sha256 of its start event equals prompt_hash()) and,
     with redo_changed (dev), also the current map text and settings; any other is deleted first, so after an abort, a
     prompt change or a change of map or settings the task starts afresh, while a kept log gives its result without a
-    new run. Without redo_changed (test and the reserves, where a finished run is never repeated and the freeze keeps
-    maps and settings) only the prompt counts. ServerDown deletes the log of its task and passes on; with workers > 1
+    new run. A setting that is None (unknown, such as the model path after a failed GET /props) in the current
+    settings or in the log's start event is no change; a log whose start event lacks the setting still differs.
+    Without redo_changed (test and the reserves, where a finished run is never repeated and the freeze keeps maps and
+    settings) only the prompt counts. ServerDown deletes the log of its task and passes on; with workers > 1
     (threads) the tasks not yet started are cancelled. With marker, marker() is read before and after each run: two
     values that are not None and differ mean that the engine restarted during the task, which counts as ServerDown.
     """
@@ -113,7 +115,7 @@ def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext]
         if redo_changed:
             context = ctx[task.instance_id]
             wanted |= {"map_sha256": map_sha256(_map_of(condition, context), context.graph), **(settings or {})}
-        if log.exists() and not (RunLogger.finished(log) and _started_with(log, wanted)):
+        if log.exists() and not (RunLogger.finished(log) and _started_with(log, wanted, set(settings or {}))):
             log.unlink()
 
     def one(task: Task) -> dict:
@@ -130,10 +132,17 @@ def run_condition(condition: str, tasks: list[Task], ctx: dict[str, TaskContext]
         pool.shutdown(wait=True, cancel_futures=True)
 
 
-def _started_with(log: Path, wanted: Mapping[str, Any]) -> bool:
-    """Whether the start event of log has each entry of wanted."""
+def _started_with(log: Path, wanted: Mapping[str, Any], unknowable: Collection[str] = ()) -> bool:
+    """Whether the start event of log has each entry of wanted. A key of unknowable counts as equal when its value is
+    None in wanted or recorded as None in the start event (Ruling 71: "when known")."""
     start = logged_start(log)
-    return all(start.get(key) == value for key, value in wanted.items())
+
+    def same(key: str, value: Any) -> bool:
+        if key in unknowable and (value is None or (key in start and start[key] is None)):
+            return True
+        return start.get(key) == value
+
+    return all(same(key, value) for key, value in wanted.items())
 
 
 def _map_of(condition: str, context: TaskContext) -> StationMap | None:

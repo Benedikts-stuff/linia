@@ -266,7 +266,7 @@ def test_run_condition_logs_the_settings_of_the_run(tmp_path):
 
 @pytest.mark.parametrize("change", [{"tool_protocol": "text"}, {"reasoning_effort": "high"},
                                     {"token_counter": "http://x/v1/messages/count_tokens"},
-                                    {"server_model_path": None}, "map"])
+                                    {"server_model_path": "/m/other.gguf"}, "map"])
 def test_run_condition_runs_a_log_of_another_map_or_setting_again_on_dev(tmp_path, change):
     # Ruling 71: like a log of another prompt; on the frozen splits (redo_changed False) a finished run stays.
     task = Task("t1", "o/shop", "c", ISSUE, "")
@@ -286,6 +286,28 @@ def test_run_condition_runs_a_log_of_another_map_or_setting_again_on_dev(tmp_pat
     start = json.loads((tmp_path / "K4" / "t1.jsonl").read_text().splitlines()[0])
     assert start["map_sha256"] == pipeline.map_sha256(ctx["t1"].maps["K4"], ctx["t1"].graph)
     assert {key: start[key] for key in settings} == settings
+
+def test_run_condition_keeps_a_dev_log_while_the_model_path_is_unknown(tmp_path):
+    # Ruling 71 records the model path "when known": an unknown path (None, e.g. after one failed GET /props) is no
+    # change, neither in the current settings nor in the log; a log without the setting at all still differs.
+    task = Task("t1", "o/shop", "c", ISSUE, "")
+    answer = reply_tool("antworte", {"funktionen": ["apply_discount"]})
+    log = tmp_path / "K4" / "t1.jsonl"
+    unknown = {**SETTINGS, "server_model_path": None}
+    run_condition("K4", [task], context(), FakeLLM([answer]), tmp_path, words, settings=SETTINGS)
+    assert run_condition("K4", [task], context(), FakeLLM([]), tmp_path, words, settings=unknown)[0]["acc5"]
+    assert pipeline.logged_start(log)["server_model_path"] == "/m/qwen4.gguf"
+    log.unlink()
+    run_condition("K4", [task], context(), FakeLLM([answer]), tmp_path, words, settings=unknown)
+    assert run_condition("K4", [task], context(), FakeLLM([]), tmp_path, words, settings=SETTINGS)[0]["acc5"]
+    assert pipeline.logged_start(log)["server_model_path"] is None
+    lines = log.read_text().splitlines()
+    start = json.loads(lines[0])
+    del start["server_model_path"]  # a log from before Ruling 71
+    log.write_text("\n".join([json.dumps(start), *lines[1:]]) + "\n")
+    llm = FakeLLM([answer])
+    assert run_condition("K4", [task], context(), llm, tmp_path, words, settings=SETTINGS)[0]["acc5"]
+    assert len(llm.calls) == 1 and pipeline.logged_start(log)["server_model_path"] == "/m/qwen4.gguf"
 
 def git_repo(path, files):
     """A git repo at path with files ({relative path: text}) committed; returns the commit."""
@@ -757,9 +779,12 @@ def test_run_on_dev_records_its_settings_and_runs_a_log_of_another_map_or_settin
     write_json(wd.map_file("K4", "dev-1"), {**other.to_json(), "tokens": 0})  # e.g. after maps --force
     assert main([*run, "--reasoning-effort", "high"]) == 0 and stub.chats == 3
     assert pipeline.logged_start(log)["map_sha256"] == pipeline.map_sha256(other, g)
-    stub.props = {}  # a server without /props data: the model path is unknown
+    stub.props = {}  # no /props data (or one failed request): the model path is unknown, which is no change
+    assert main([*run, "--reasoning-effort", "high"]) == 0 and stub.chats == 3
+    assert pipeline.logged_start(log)["server_model_path"] == "/m/qwen4.gguf"
+    stub.props = {"model_path": "/m/other.gguf"}  # another model: the log is run again
     assert main([*run, "--reasoning-effort", "high"]) == 0 and stub.chats == 4
-    assert pipeline.logged_start(log)["server_model_path"] is None
+    assert pipeline.logged_start(log)["server_model_path"] == "/m/other.gguf"
     capsys.readouterr()
 
 def test_each_condition_runs_with_its_own_map(tmp_path, server, capsys):

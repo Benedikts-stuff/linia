@@ -563,7 +563,7 @@ def _settings(args: argparse.Namespace, frozen: dict[str, str] | None) -> _Setti
 def _run_settings(server: str, tool_protocol: str, reasoning_effort: str, count: ServerTokenCounter) -> dict[str, Any]:
     """What the start event of each run records and dev compares before it keeps a finished run (Ruling 71): tool
     protocol, reasoning effort (as on the command line), the token counter's endpoint and the server's model path from
-    /props, None if it gives none."""
+    /props, None if it gives none or the request fails; dev takes None for unknown, not for a change."""
     count(_COUNT_PROBE)  # the endpoint is known after the first count
     model_path = server_props(server).get("model_path")
     return {"tool_protocol": tool_protocol, "reasoning_effort": reasoning_effort, "token_counter": count.endpoint,
