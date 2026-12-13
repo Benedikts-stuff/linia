@@ -13,7 +13,7 @@ Liniennetz ist ein kleines, lokal laufendes Modell, das aus einer Codebase eine 
 - **Plan:** 16 Wochen bei 10–15 Stunden pro Woche, in vier Phasen: Orakel-Test (W1–3), Kartenzeichner (W4–9), Werkzeug und Messung (W10–13), Veröffentlichung (W14–16).
 - **Entscheidungspunkte:** G0 nach Woche 3 prüft, ob eine ideale Karte überhaupt hilft. G1 nach Woche 9 prüft, ob das Modell genug davon lernt. G2 nach Woche 13 prüft die Zielwerte für den Release.
 - **Ergebnis:** Modell, Datensatz und schwere Testfälle auf Hugging Face, das Werkzeug auf GitHub und ein Blogpost mit interaktiven Liniennetzen bekannter Repos.
-- **Chancen:** Ein nützliches, veröffentlichtes Werkzeug mit eigenem Modell: etwa 85 %. Dass die gelernte Karte PageRank- und LLM-Karte schlägt: etwa 50 %, nach einem positiven Orakel-Test etwa 70 %.
+- **Chancen:** Ein nützliches, veröffentlichtes Werkzeug mit eigenem Modell: etwa 85 %. Dass die gelernte Karte PageRank- und LLM-Karte schlägt: etwa 50 %, nach einem positiven Orakel-Test etwa 70 %. Der Orakel-Test selbst ist trennscharf: Ohne echten Vorteil gibt er in höchstens 5 % der Fälle grünes Licht, einen echten Vorsprung von 9 Punkten erkennt er zu 95–97 %.
 
 ## Ausgangslage und Motivation
 
@@ -151,10 +151,10 @@ Alle Lernsignale sind öffentlich. Echte Fixes und Agenten-Verläufe zeigen, wo 
 
 | Quelle | Umfang | Rolle im Projekt | Hinweis |
 | --- | --- | --- | --- |
-| [SWE-Gym](https://arxiv.org/abs/2412.21139) | 2.438 echte Aufgaben aus 11 Python-Repos, mit Umgebung und Tests | Orakel-Test in Phase 0, danach auch Labels | rund 200 Aufgaben pro Repo, genug für eine Ideal-Karte je Repo |
+| [SWE-Gym](https://arxiv.org/abs/2412.21139) | 2.438 echte Aufgaben aus 11 Python-Repos, mit Umgebung und Tests | Orakel-Test in Phase 0 und Messung von G1, nie Training | rund 200 Aufgaben pro Repo, genug für eine Ideal-Karte je Repo; fest geteilt in Dev, Test und zwei Reserven |
 | [SWE-smith](https://arxiv.org/abs/2504.21798) | 50.000 Aufgaben aus 128 Python-Repos, je Repo eine Ausführungsumgebung | Hauptquelle für Labels und Testläufe ab Phase 1 | Fehler sind synthetisch erzeugt, deshalb mit echten Issues mischen |
 | [SWE-smith-Verläufe](https://huggingface.co/datasets/SWE-bench/SWE-smith-trajectories) | 5.017 Verläufe von SWE-agent mit Claude 3.7 Sonnet, im Viewer 76.002 Zeilen in drei Formaten | welche Funktionen erfolgreiche Lösungswege besuchen | MIT-Lizenz |
-| [SWE-rebench](https://arxiv.org/abs/2505.20411) | über 21.000 echte Python-Aufgaben mit Umgebung, laufend neue | echte Issues fürs Training; frische Aufgaben für die Abschlussmessung | Lizenz vor Nutzung prüfen |
+| [SWE-rebench](https://arxiv.org/abs/2505.20411) | über 21.000 echte Python-Aufgaben mit Umgebung, laufend neue | echte Issues fürs Training, ohne die 11 SWE-Gym-Repos; frische Aufgaben für die Abschlussmessung | Lizenz vor Nutzung prüfen |
 | [DyPyBench](https://arxiv.org/abs/2403.00539) | 50 lauffähige Python-Projekte, 681.000 Zeilen, 30.000 Tests | Laufzeit-Aufrufgraphen ohne eigenen Docker-Aufbau | ab Version 1 |
 | SWE-bench Lite und Verified | 300 beziehungsweise 500 Aufgaben aus 12 Repos | nur Test, nie Training | bekannte Repos, Kontamination möglich |
 | [Loc-Bench](https://arxiv.org/html/2503.09089v2) | 560 Aufgaben: 242 Bugs, 150 Features, 139 Performance, 29 Security | nur Test | Bug-Issues nach Oktober 2024 |
@@ -172,7 +172,8 @@ Alle Lernsignale sind öffentlich. Echte Fixes und Agenten-Verläufe zeigen, wo 
 **Splits und Schutz vor Datenlecks**
 
 - Getrennt wird nach Repos: SWE-smith-Repos werden fest per Hash des Namens aufgeteilt, 100 für Training, 14 für Validierung, 14 für Test.
-- Repos aus SWE-bench, Loc-Bench und MULocBench kommen nie ins Training. Eine Namensliste prüft das automatisch vor jedem Trainingslauf.
+- Repos aus SWE-Gym, SWE-bench, Loc-Bench und MULocBench kommen nie ins Training; an den SWE-Gym-Repos werden G0 und G1 gemessen. Eine Namensliste prüft das automatisch vor jedem Trainingslauf.
+- SWE-Gym wird fest und nach Repo geschichtet geteilt: 100 Dev-Aufgaben zum Abstimmen von Prompt und Harness, 560 Testaufgaben, Reserve A mit 150 Aufgaben für eine Grauzone bei G0 und Reserve B mit 150 Aufgaben für eine Wiederholung bei G1. Testaufgaben laufen erst nach dem Freeze (siehe Statistik und Protokoll).
 - Die Ideal-Karte für eine Aufgabe nutzt nur Lösungswege anderer Aufgaben desselben Repos, die keine ihrer Fix-Funktionen berühren (leave-one-function-out). So kann die Karte das Ziel nicht über ähnliche Aufgaben verraten.
 - Die Abschlussmessung nutzt zusätzlich nur Aufgaben, die nach dem Release von Qwen4 (4. Dezember 2026) entstanden sind.
 - Drei automatische Tests laufen bei jedem Datenbau: keine Überschneidung der Repo-Listen, keine Aufgabe nutzt ihren eigenen Fix, Stichtag eingehalten.
@@ -234,7 +235,7 @@ Im Messstand und im fertigen Werkzeug nutzt der Agent dieselben Werkzeuge. Karte
 
 **Navigator im Messstand**
 
-- **Modell:** Qwen4 (35B-A3B), quantisiert, über einen llama.cpp-Server mit OpenAI-kompatibler API. Temperatur 0, Prompt-Caching an.
+- **Modell:** Qwen4 (35B-A3B), quantisiert, über einen llama.cpp-Server mit OpenAI-kompatibler API. Temperatur 0, Prompt-Caching an. Werkzeugaufrufe laufen nativ über die Option --jinja; liefert eine Probe weniger als 19 von 20 gültige Aufrufe, nutzen alle Bedingungen ein Textprotokoll.
 - **Budget pro Aufgabe:** höchstens 30 Schritte und 64.000 Tokens Kontext.
 - **Ausgabe:** eine Rangliste von bis zu 10 Funktionen im Format `datei.py::Klasse.methode`, je Treffer eine Zeile Begründung.
 - **Basiswerkzeuge in allen Bedingungen:** `oeffne(datei, von, bis)`, `suche(text)` mit ripgrep und höchstens 20 Treffern, `springe(symbol)` als Sprung zur Definition über Jedi.
@@ -264,25 +265,26 @@ Phase 0 nutzt davon nur `station`; die Karte selbst steht im System-Prompt. Die 
 
 ## Evaluation
 
-Das Projekt gilt als Erfolg, wenn die gelernte Karte im selben Aufbau die Regel-Karte um mindestens 5 Punkte Acc@5 auf Funktionsebene schlägt und mit der LLM-Karte mindestens gleichzieht. Alle Schwellen stehen hier vorab fest und werden nach den Ergebnissen nicht verschoben.
+Das Projekt gilt als Erfolg, wenn die gelernte Karte im selben Aufbau die Regel-Karte um mindestens 5 Punkte Acc@5 auf Funktionsebene schlägt und mit der LLM-Karte mindestens gleichzieht. Fällt G0 nur knapp positiv aus, gelten niedrigere Schwellen, die ebenfalls schon feststehen (siehe Zielwerte). Alle Schwellen stehen hier vorab fest und werden nach den Ergebnissen nicht verschoben.
 
 **Vergleichsbedingungen** (gleicher Navigator, gleiche Basiswerkzeuge, gleiches Kartenbudget)
 
 | Kürzel | Bedingung | Zweck | ab Phase |
 | --- | --- | --- | --- |
-| K0 | keine Karte | Untergrenze | 0 |
-| K1 | Regel-Karte: Ausgabe von aider --show-repo-map mit 3.000 Tokens | wichtigster Gegner | 0 |
+| K0 | keine Karte | Untergrenze; in Phase 0 auf 150 der 560 Testaufgaben | 0 |
+| K1 | Regel-Karte: Ausgabe von aider --show-repo-map mit 3.000 Tokens, pro Aufgabe am Basis-Commit gebaut | wichtigster Gegner | 0 |
 | K2 | ganzer Graph als Werkzeug, wie bei LocAgent | Struktur ohne Auswahl | 2 |
-| K3 | LLM-Karte: Qwen4 liest Dateizusammenfassungen und wählt Stationen und Linien; Stichprobe auch mit einem Frontier-Modell | zweiter Hauptgegner, Baukosten mitmessen | 0 |
+| K3 | LLM-Karte: Qwen4 wählt die Stationen aus Dateizusammenfassungen; Stichprobe auch mit einem Frontier-Modell | zweiter Hauptgegner, Baukosten mitmessen | 0 |
 | K4 | Ideal-Karte aus Lösungswegen anderer Aufgaben ohne gemeinsame Fix-Funktionen | Obergrenze, nur wo Verläufe existieren | 0 |
+| K4s | Ideal-Karte wie K4, aber ohne die Fix-Funktionen der Aufgabe | prüft, ob die Karte bei der Orientierung hilft oder nur die Lösung zeigt; Nebenanalyse auf 280 Testaufgaben | 0 |
 | K5 | gelernte Karte | unser System | 1 |
 | K6 | gelernte Karte mit LightGBM statt Graph-Modell | Ablation des Modells | 1 |
 
-**So entsteht die LLM-Karte K3:** Qwen4 fasst jede Datei in höchstens 100 Tokens zusammen. Danach wählt es aus den Zusammenfassungen und den Funktionslisten k Stationen, im selben JSON-Format wie K5; die Linien baut wie bei allen Karten der Linienbauer. Bauzeit und verbrauchte Tokens werden mitgemessen.
+**So entsteht die LLM-Karte K3:** Qwen4 fasst jede Datei einmal pro Repo in höchstens zwei Sätzen (bis 120 Tokens) zusammen. Danach wählt es aus den Zusammenfassungen und den Funktionslisten k Stationen, im selben JSON-Format wie K5; die Linien baut wie bei allen Karten der Linienbauer. Weil sich ein Repo zwischen den Aufgaben verändert, wählt Qwen4 die Stationen pro Zeitabschnitt neu, drei Abschnitte je Repo. Fehlen nach dem Abgleich mit dem Commit einer Aufgabe mehr als 10 % der Stationen, wählt es für diese Aufgabe neu. Bauzeit und verbrauchte Tokens werden mitgemessen.
 
 **Testmengen**
 
-- **Phase 0:** 400 echte Aufgaben aus den 11 Repos von SWE-Gym, etwa gleich viele pro Repo; vorab ausgeschlossen werden Aufgaben ohne Fix-Funktion oder mit mehr als fünf Fix-Funktionen, weil Acc@5 dort nicht erreichbar ist.
+- **Phase 0:** 560 echte Testaufgaben aus den 11 Repos von SWE-Gym, etwa gleich viele pro Repo, dazu 100 Dev-Aufgaben und zwei Reserven mit je 150 (siehe Splits); vorab ausgeschlossen werden Aufgaben ohne Fix-Funktion oder mit mehr als fünf Fix-Funktionen, weil Acc@5 dort nicht erreichbar ist. G1 misst auf denselben 560 Testaufgaben.
 - **Phase 2 (Abschluss):** Loc-Bench (560), eine Stichprobe von 300 Aufgaben aus MULocBench mit Funktionsbezug, die 14 Test-Repos aus SWE-smith und 100–200 frische Aufgaben nach dem 4. Dezember 2026.
 - **Schwere Fälle:** Aufgaben, deren Fix-Funktion mindestens drei Aufrufkanten vom Einstieg entfernt liegt oder deren Issue keine Funktion nennt.
 - **Externe Referenzen:** veröffentlichte Zahlen von SweRank und RepoNavigator auf denselben Benchmarks; ein Frontier-Agent auf einer Stichprobe von 100 Aufgaben über die API.
@@ -305,13 +307,16 @@ Das Projekt gilt als Erfolg, wenn die gelernte Karte im selben Aufbau die Regel-
 | Schlagzeile | K5 gegen Frontier-Agent, 100 Aufgaben | höchstens 5 Punkte Rückstand bei höchstens 10 % der Tokens |
 | Werkzeug | Bau, Update, Größe | unter 2 Minuten pro 1 Mio. Zeilen, unter 10 s, höchstens 3.000 Tokens |
 
+Endet G0 mit „weiter mit angepassten Zielen“, gelten diese vorab festgelegten Schwellen: Muss 1 mindestens +3 Punkte, Muss 2 mindestens +6 Punkte. Alle übrigen Zielwerte bleiben.
+
 **Statistik und Protokoll**
 
-- Alle Bedingungen laufen auf denselben Aufgaben, also gepaart. Unterschiede prüft ein McNemar-Test; dazu kommt ein 95-%-Bootstrap-Intervall mit 10.000 Ziehungen.
-- Grob überschlagen reichen rund 500 gepaarte Aufgaben, um 5 Punkte abzusichern. Für die schweren Fälle mit etwa 150 Aufgaben braucht es deshalb 10 Punkte.
-- Temperatur 0, ein Lauf pro Aufgabe. Eine Stichprobe von 50 Aufgaben läuft zusätzlich mit drei Seeds bei Temperatur 0,7, um die Streuung zu schätzen.
-- Jeder Lauf wird vollständig als JSONL protokolliert, auch abgebrochene. Ausgeschlossen wird nichts nachträglich.
-- Annahme für die Planung: im Schnitt unter 60 s pro Lauf. Woche 2 misst den echten Wert; danach wird der Testumfang so festgelegt, dass die Abschlussläufe in höchstens zehn Nächten durchlaufen.
+- Alle Bedingungen laufen auf denselben Aufgaben, also gepaart. Unterschiede prüft ein McNemar-Test; dazu kommt ein Bootstrap-Intervall mit 10.000 Ziehungen, für G0 mit 90 %, für die Zielwerte mit 95 %.
+- Trennschärfe von G0, geprüft mit 20.000 simulierten Durchläufen: Mit 560 Testaufgaben gibt die Regel ohne echten Vorteil in 2–5 % der Fälle grünes Licht. Bei einem echten Vorsprung von 9 Punkten fällt sie zu 95–97 % positiv aus, bei 6 Punkten zu 70–74 %. 700 Aufgaben brächten kaum mehr. Auf den schweren Fällen (geschätzt 200 Aufgaben) reicht deshalb erst ein Vorsprung von 15 Punkten allein für ein Weiter.
+- Vorregistrierung: Abgestimmt wird nur auf Dev-Aufgaben, mit höchstens zwei Änderungen am Prompt. Vor dem ersten Testlauf friert ein Commit Testliste, Prompt, Code, Modelldatei und Serverstart per Hash ein; der Harness verweigert Testläufe, sobald sich davon etwas ändert. Ein Fehler im Harness heißt: beheben, neu einfrieren, alle Testläufe von vorn.
+- Temperatur 0, ein Lauf pro Aufgabe. Vor dem Freeze läuft K0 zweimal auf 30 Dev-Aufgaben; die Übereinstimmung soll mindestens 90 % betragen. Ab Phase 2 läuft zusätzlich eine Stichprobe von 50 Aufgaben mit drei Seeds bei Temperatur 0,7, um die Streuung zu schätzen.
+- Jeder Lauf wird vollständig als JSONL protokolliert, auch abgebrochene. Ausgeschlossen wird nichts nachträglich. Fällt der Server aus, bricht der Lauf ab und setzt später fort; ein Ausfall zählt nie als Fehltreffer.
+- Rechenaufwand in Phase 0: etwa 2.100 Testläufe und 800 Dev-Läufe. Der Dev-Pilot misst die Zeit pro Lauf; passt die Hochrechnung nicht in zehn Nächte, greift die Streichliste für Phase 0, nie bei K1, K3 und K4 auf den Testaufgaben.
 
 ## Umsetzungsplan
 
@@ -325,27 +330,28 @@ G0 ist der wichtigste Punkt: Er kostet drei Wochen und entscheidet, ob die restl
 
 | Woche | Arbeitspaket | Fertig, wenn |
 | --- | --- | --- |
-| W1 | Projektgerüst mit uv, pytest und GitHub Actions | `make test` läuft grün, auch in der CI |
-| W1 | Qwen4 über llama-server mit --jinja für Werkzeugaufrufe, OpenAI-API und Prompt-Caching | in 20 Probeläufen sind mindestens 95 % der Werkzeugaufrufe gültig; Tokens pro Sekunde gemessen |
-| W1 | Aufgabenauswahl: 400 Testaufgaben aus den 11 SWE-Gym-Repos; die übrigen Aufgaben speisen die Ideal-Karte | die Liste liegt mit Hash im Repo |
-| W1 | Straßennetz mit Python-ast und Jedi, Export als JSON | mindestens 95 % der vom Patch geänderten Python-Dateien lassen sich parsen; ein Repo baut in unter 60 s |
-| W2 | Fixes auf Funktionen abbilden, Einstieg aus dem Issue lesen, Lösungsweg ableiten | 20 Aufgaben von Hand geprüft, mindestens 90 % korrekt |
-| W2 | Ideal-Karte (leave-one-function-out) und Linienbauer v0 | Leck-Test grün; ein Offline-Vortest zeigt, ob die Ideal-Karte mehr Fix-Funktionen abdeckt als die Regel-Karte |
-| W2 | Regel-Karte K1 per aider --show-repo-map und LLM-Karte K3 mit Qwen4 | beide für alle 11 Repos gebaut, Bauzeiten gemessen |
-| W2 | Harness mit Basis- und Kartenwerkzeugen, Standortzeile und JSONL-Protokoll | 10 Aufgaben laufen in allen vier Bedingungen fehlerfrei; mittlere Zeit pro Lauf gemessen |
-| W3 | Nachtläufe: vier Bedingungen auf 400 Aufgaben, mit Zwischenhalt nach 50 Aufgaben zur Fehlersuche | alle Läufe protokolliert |
-| W3 | Auswertung mit gepaarter Statistik und schweren Fällen; Ergebnis-Memo auf zwei Seiten | Entscheidung G0 ist mit Zahlen begründet |
+| W1 | Projektgerüst mit uv, pytest und GitHub Actions | die Tests laufen grün, auch in der CI |
+| W1 | Qwen4 über llama-server mit --jinja für Werkzeugaufrufe, OpenAI-API und Prompt-Caching; Durchsatz mit einem und mit zwei Slots verglichen | in 20 Probeläufen sind mindestens 19 Werkzeugaufrufe gültig, sonst gilt das Textprotokoll; Tokens pro Sekunde gemessen |
+| W1 | Aufteilung von SWE-Gym, nach Repo geschichtet: 100 Dev-, 560 Test- und zweimal 150 Reserveaufgaben; alle Aufgaben mit Fix-Funktionen speisen die Ideal-Karte | die Listen liegen mit Hash im Repo |
+| W1 | Straßennetz mit Python-ast und Jedi, Export als JSON | mindestens 95 % der vom Patch geänderten Python-Dateien lassen sich parsen; Jedi bestätigt mindestens 80 % der Kanten; ein Repo baut in unter 60 s |
+| W2 | Fixes auf Funktionen abbilden, Einstieg aus dem Issue lesen, Lösungsweg ableiten | 20 Dev-Aufgaben von Hand geprüft, mindestens 90 % korrekt |
+| W2 | Ideal-Karten K4 und K4s (leave-one-function-out) und Linienbauer v0 | Leck-Test grün; ein Offline-Vortest zeigt, ob die Ideal-Karte mehr Fix-Funktionen abdeckt als die Regel-Karte |
+| W2 | Regel-Karte K1 pro Aufgabe per aider --show-repo-map, LLM-Karte K3 mit Qwen4 pro Zeitabschnitt | Karten für alle Dev-, Test- und Reserve-A-Aufgaben gebaut, Bauzeiten gemessen |
+| W2 | Harness mit Basis- und Kartenwerkzeugen, Standortzeile und JSONL-Protokoll; Dev-Pilot auf 100 Aufgaben mit höchstens zwei Prompt-Änderungen | Dev-Läufe in allen Bedingungen ohne Absturz; Zeit pro Lauf gemessen; Determinismus-Check mit mindestens 90 % Übereinstimmung |
+| W3 | Freeze: Vorregistrierung mit Hashes von Testliste, Prompt, Code, Modelldatei und Serverstart | Vorregistrierung im Repo; der Harness verweigert Testläufe bei Abweichungen |
+| W3 | Nachtläufe: K1, K3 und K4 auf 560 Testaufgaben, K0 auf 150, K4s auf 280; Zwischenhalt nach 50 Aufgaben nur zur Fehlersuche | alle Läufe protokolliert |
+| W3 | Auswertung mit gepaarter Statistik und schweren Fällen; bei Grauzone Reserve A; Ergebnis-Memo auf zwei Seiten | Entscheidung G0 ist mit Zahlen begründet |
 
 **Phase 1: Kartenzeichner v0 (W4–9, etwa 75 Stunden)**
 
 | Woche | Arbeitspaket | Fertig, wenn |
 | --- | --- | --- |
-| W4 | Label-Pipeline für alle 128 SWE-smith-Repos plus echte Issues aus SWE-Gym und SWE-rebench; Splits per Hash | Datensatzkarte geschrieben, drei Leck-Tests grün |
+| W4 | Label-Pipeline für die SWE-smith-Repos plus echte Issues aus SWE-rebench, ohne die 11 SWE-Gym-Repos; Splits per Hash | Datensatzkarte geschrieben, drei Leck-Tests grün |
 | W5 | Merkmale: Embeddings vorberechnen, Strukturmerkmale, RWSE; Datensätze für PyTorch Geometric | jedes Repo lädt in unter 5 s |
 | W6 | Baselines PageRank und LightGBM, Graph-Modell v0 mit GATv2; Mini-Navigationstest mit der LightGBM-Karte auf drei Validierungs-Repos | NDCG@k aller drei in einer Tabelle und ein erstes Navigationssignal; schließt LightGBM schon zwei Drittel der Lücke, wird W7 zum Puffer |
 | W7 | Graph-Transformer mit ListNet; Suche über Breite, Schichten und Lernrate in höchstens 12 Läufen | beste Konfiguration fest eingecheckt |
 | W8 | Linienbauer final, Textformat der Karte, Prüfung ohne Agent | Abdeckung der Fix-Funktionen mindestens 80 % |
-| W9 | Navigationstest auf den Validierungs-Repos mit K1, K4, K5 und K6 | Entscheidung G1 ist mit Zahlen begründet |
+| W9 | Navigationstest mit K5 und K6 auf den 560 Testaufgaben aus Phase 0, gepaart mit den eingefrorenen Läufen von K1, K3 und K4; Modellauswahl vorher nur auf Validierungs-Repos | Entscheidung G1 ist mit Zahlen begründet |
 
 **Phase 2: Werkzeug und Messung (W10–13, etwa 50 Stunden)**
 
@@ -370,8 +376,8 @@ Drei feste Entscheidungspunkte sorgen dafür, dass ein Scheitern spätestens nac
 
 | Punkt | Termin | Weiter, wenn | Grauzone | Sonst |
 | --- | --- | --- | --- | --- |
-| G0 | Ende W3 (24. Januar 2027) | Ideal-Karte liegt mindestens 5 Punkte vor der Regel-Karte (alle Aufgaben) oder 10 Punkte (schwere Fälle) und vor der LLM-Karte; die untere Grenze des gepaarten 90-%-Intervalls liegt über 0 | Vorsprung 2 bis 5 Punkte: 150 weitere Aufgaben laufen lassen, dann neu entscheiden; ebenso, wenn die Ideal-Karte die Regel-Karte schlägt, aber nicht die LLM-Karte (dann die Mischform prüfen) | Vorsprung unter 2 Punkten: kein gelerntes Modell, weiter mit einem der Ausweichpfade unten |
-| G1 | Ende W9 (7. März 2027) | gelernte Karte schließt mindestens zwei Drittel der Lücke zwischen Regel- und Ideal-Karte | ein bis zwei Drittel: Laufzeitkanten und echte Issues als Labels nachziehen (zwei Wochen), dann neu messen | unter einem Drittel: LightGBM-Variante ausliefern, Graph-Modell als Forschungsvorschau |
+| G0 | Ende W3 (24. Januar 2027) | Ideal-Karte liegt auf den 560 Testaufgaben mindestens 7,5 Punkte vor der Regel-Karte, die untere Grenze des gepaarten 90-%-Intervalls liegt über 0, und sie liegt vor der LLM-Karte. Mit angepassten Zielen (Muss 1: +3, Muss 2: +6) geht es weiter bei 4,5 bis 7,5 Punkten unter denselben Bedingungen oder bei mindestens 15 Punkten auf den schweren Fällen | jeder andere Ausgang: Reserve A mit 150 Aufgaben laufen lassen und einmal mit allen Daten neu entscheiden; bleibt es Grauzone, gilt „Sonst“. Liegt die LLM-Karte vorn, ist Ausweichpfad 4 der erste Kandidat | Vorsprung unter 2 Punkten und auf schweren Fällen unter 10: kein gelerntes Modell, weiter mit einem der Ausweichpfade unten |
+| G1 | Ende W9 (7. März 2027) | gelernte Karte schließt auf den 560 Testaufgaben mindestens zwei Drittel der Lücke zwischen Regel- und Ideal-Karte; die Läufe von K1 und K4 aus Phase 0 gelten weiter, solange Harness, Prompt und Modelldatei unverändert sind, sonst werden sie neu gerechnet | ein bis zwei Drittel: Laufzeitkanten und mehr echte Issues als Labels nachziehen (zwei Wochen), dann auf Reserve B neu messen | unter einem Drittel: LightGBM-Variante ausliefern, Graph-Modell als Forschungsvorschau |
 | G2 | Ende W13 (4. April 2027) | Muss 1 bis 4 und die Werkzeugziele sind erfüllt | teilweise erfüllt: Release als Forschungsvorschau mit ehrlichen Zahlen | Muss 1 verfehlt: nicht als neu verkaufen; Bericht veröffentlichen, Werkzeug als Hilfsmittel |
 
 **Ausweichpfade nach einem negativen G0**
@@ -379,6 +385,7 @@ Drei feste Entscheidungspunkte sorgen dafür, dass ein Scheitern spätestens nac
 1. **Werkzeug ohne gelerntes Modell:** Regel-Karte plus Linien, Standort und Live-Ansicht. Kleiner, aber sofort nützlich und in vier Wochen fertig.
 2. **Befund veröffentlichen:** ein Kurzbericht, dass Landmarken über Graph-Ranking hinaus nichts bringen. Das ist ein ehrliches, zitierbares Ergebnis.
 3. **Anderer Hebel:** prüfen, ob Linien und Richtung allein helfen, auch wenn die Auswahl der Stationen nichts bringt.
+4. **LLM-Karte als Lehrer, wenn sie vorn liegt:** Ein kleines Modell lernt, die Stationswahl von Qwen4 nachzubilden. Das Werkzeug liefert dann die Qualität der LLM-Karte lokal und ohne Wartezeit, mit eigenem Modell.
 
 **Wenn die Zeit knapp wird**
 
@@ -390,6 +397,8 @@ Termine werden nicht verschoben, stattdessen schrumpft der Umfang. Gestrichen wi
 4. MULocBench-Stichprobe von 300 auf 150 Aufgaben
 5. Technischer Bericht (nur Blogpost und Ergebnistabelle)
 
+Innerhalb von Phase 0 gilt eine eigene Reihenfolge: K4s von 280 auf 140 Aufgaben, K0 von 150 auf 75, Dev-Pilot von 100 auf 50 Aufgaben. K1, K3 und K4 auf den 560 Testaufgaben werden nie gekürzt.
+
 ## Risiken und Gegenmaßnahmen
 
 Das größte Risiko ist, dass auch eine ideale Karte kaum hilft. Genau das prüft der Orakel-Test zuerst.
@@ -397,12 +406,17 @@ Das größte Risiko ist, dass auch eine ideale Karte kaum hilft. Genau das prüf
 | Risiko | Wahrscheinlichkeit | Gegenmaßnahme | Frühwarnzeichen |
 | --- | --- | --- | --- |
 | Ideal-Karte hilft kaum | mittel | Orakel-Test vor jedem Modellbau, Ausweichpfade bei G0 | Vorsprung unter 2 Punkten nach W3 |
-| LLM-Karte ist gleich gut | mittel | Botschaft „gleich gut, aber lokal, 20-mal schneller, immer aktuell“; Mischform: Modell wählt Stationen, LLM benennt sie | K3 mindestens gleichauf mit K5 im Test in W9 |
+| Ideal-Karte gewinnt nur, weil sie die Lösung zeigt | mittel | leave-one-function-out; Nebenbedingung K4s ohne die Fix-Funktionen der Aufgabe | K4 klar vorn, K4s kaum besser als K1 |
+| Abstimmen auf der Testmenge schönt G0 | mittel | Dev-Split zum Abstimmen, Vorregistrierung per Hash vor dem ersten Testlauf, Reserve B für G1 | Änderungen am Messstand nach dem Freeze; der Harness bricht dann ab |
+| LLM-Karte ist gleich gut | mittel | Botschaft „gleich gut, aber lokal, 20-mal schneller, immer aktuell“; Mischform: Modell wählt Stationen, LLM benennt sie; Ausweichpfad 4 | K3 mindestens gleichauf mit K4 in G0 oder mit K5 in G1 |
 | Agent ignoriert die Karte | mittel | Karte im Prompt, Standortzeile in jeder Antwort, Begründung über Stationen verlangt; Kartennutzung wird gemessen | weniger als 70 % der Läufe greifen auf die Karte zu |
-| Benchmarks gesättigt oder kontaminiert | hoch auf Dateiebene | Funktionsebene, schwere Fälle, MULocBench und Aufgaben nach dem 4. Dezember 2026 | K0 liegt auf einer Testmenge schon über 80 % |
-| Synthetische Fehler verzerren die Labels | mittel | Orakel-Test auf echten Issues (SWE-Gym); echte Issues aus SWE-Gym und SWE-rebench beimischen; Ablation synthetisch gegen gemischt | großer Unterschied zwischen beiden Varianten in W9 |
-| Statische Analyse verfehlt Python-Dynamik | mittel | Jedi für die Namensauflösung, Laufzeitkanten ab Version 1 | weniger als 95 % der Fix-Funktionen als Knoten in W1 |
-| Messläufe dauern zu lange | mittel | Prompt-Caching, Uni-Cluster parallel, Testumfang nach Messung in W2 | im Schnitt mehr als 90 s pro Lauf |
+| Werkzeugaufrufe von Qwen4 unzuverlässig | niedrig bis mittel | Probe mit 20 Aufrufen; sonst Textprotokoll für alle Bedingungen | weniger als 19 von 20 gültigen Aufrufen |
+| Benchmarks gesättigt oder kontaminiert | hoch auf Dateiebene | Funktionsebene, schwere Fälle, MULocBench und Aufgaben nach dem 4. Dezember 2026; in Phase 0 vorab festgelegt: Liegt K0 auf Dev über 75 %, entscheidet G0 nur auf den schweren Fällen | K0 liegt auf einer Testmenge schon über 75 % |
+| Synthetische Fehler verzerren die Labels | mittel | Orakel-Test auf echten Issues (SWE-Gym); echte Issues aus SWE-rebench beimischen; Ablation synthetisch gegen gemischt | großer Unterschied zwischen beiden Varianten in W9 |
+| Statische Analyse verfehlt Python-Dynamik | mittel | Jedi für Namensauflösung und Kantenprüfung, Laufzeitkanten ab Version 1 | weniger als 95 % der geänderten Dateien parsen, oder Jedi bestätigt unter 80 % der Kanten |
+| Messläufe dauern zu lange | mittel | Prompt-Caching, zwei Server-Slots, Uni-Cluster, Streichliste für Phase 0 | Hochrechnung aus dem Dev-Pilot passt nicht in zehn Nächte |
+| Serverausfall in Nachtläufen | mittel | Lauf bricht ab, statt Fehltreffer zu zählen; Neustart-Schleife; Fortsetzen ab der offenen Aufgabe | Abbrüche mit „Server nicht erreichbar“ |
+| Läufe nicht reproduzierbar | niedrig | Temperatur 0, fester Seed, Determinismus-Check vor dem Freeze, gepaarte Auswertung | Übereinstimmung unter 90 % bei 30 Dev-Aufgaben |
 | Zeitmangel durch Studium, Prüfungen und Job | hoch | Streichliste, zwei Pufferwochen, wöchentliche Durchsicht | zwei Wochen in Folge unter 8 Stunden |
 | Jemand veröffentlicht vorher Ähnliches | niedrig bis mittel | Orakel-Ergebnis nach G0 als kurzen Blogpost veröffentlichen und so den Zeitpunkt sichern | neues Paper mit gelernten Stationen: abgrenzen und zitieren |
 | Lizenzen der Daten | niedrig | vor dem Release prüfen; nur abgeleitete Labels veröffentlichen, keine Rohverläufe | Lizenz unklar |
@@ -420,10 +434,10 @@ Das Projekt kommt mit der vorhandenen Hardware aus und braucht vom Budget von 1.
 
 **Hardware**
 
-- **RTX 3090:** tagsüber Entwicklung und Training, nachts Messläufe mit Qwen4. Beides gleichzeitig geht nicht, weil Qwen4 den Großteil des Grafikspeichers belegt.
+- **RTX 3090:** tagsüber Entwicklung und Training, nachts Messläufe mit Qwen4. Beides gleichzeitig geht nicht, weil Qwen4 den Großteil des Grafikspeichers belegt. Phase 0 braucht etwa 2.900 Läufe, bei 60–90 s pro Lauf also fünf bis acht Nächte; mit zwei Server-Slots weniger.
 - **Ryzen 9 5950X mit 32 GB RAM:** Parsen, Graphbau, LightGBM und Testläufe für Laufzeitkanten.
 - **Uni-Cluster mit 48 GB VRAM (optional):** parallele Messläufe in Phase 2. Der Zugang wird in W1 geklärt.
-- **Speicher:** grob 200–500 GB freier SSD-Platz für Daten, Embeddings und Umgebungen (Schätzung, in W1 prüfen).
+- **Speicher:** grob 200–500 GB freier SSD-Platz für Daten, Embeddings und Umgebungen (Schätzung, in W1 prüfen). Phase 0 braucht davon etwa 50–100 GB für die Arbeitsbäume der rund 1.000 SWE-Gym-Aufgaben.
 
 **Budget**
 
@@ -466,7 +480,7 @@ Kein Plan kann Erfolg garantieren. Dieser Plan sichert aber drei Dinge: Jede Woc
 
 **Regeln**
 
-1. **Messstand zuerst:** Harness und Auswertung stehen in W2 und ändern sich danach nur mit neuer Versionsnummer. Jede Zahl im Bericht stammt aus einem protokollierten Lauf.
+1. **Messstand zuerst:** Harness und Auswertung stehen in W2 und ändern sich danach nur mit neuer Versionsnummer. Jede Zahl im Bericht stammt aus einem protokollierten Lauf. Abgestimmt wird nur auf Dev-Aufgaben; vor jedem Testlauf friert eine Vorregistrierung den Messstand per Hash ein.
 2. **Kleinster Durchstich zuerst:** erst ein Repo von Anfang bis Ende, dann 25, dann alle. Kein Schritt wird für alle Repos gebaut, bevor er für eines funktioniert.
 3. **Wiederverwenden statt neu bauen:** Aiders Repo-Map als K1, llama.cpp, Jedi, PyTorch Geometric, elkjs und das MCP-SDK; LocAgent dient als Referenz.
 4. **Tests, wo Fehler still sind:** Datenpipeline und Leck-Schutz bekommen automatische Tests. Modellcode wird über Metriken geprüft, nicht über Unit-Tests.
@@ -506,7 +520,7 @@ Die Richtung ist entschieden. Offen sind vier Punkte, die vor oder in W1 geklär
 
 **Als Vorschlag gesetzt, bitte prüfen**
 
-- Zielwerte und Schwellen der Evaluation und der Entscheidungspunkte.
+- Zielwerte und Schwellen der Evaluation und der Entscheidungspunkte, auch die gestufte G0-Regel und die Aufteilung von SWE-Gym.
 - Python zuerst, Qwen4 als Navigator, die gewählten Benchmarks.
 - Architektur des Modells, Zeitplan mit Start am 4. Januar 2027, Aufteilung des Budgets.
 - Arbeitstitel „Liniennetz“.

@@ -12,12 +12,14 @@
 
 ## Änderungen gegenüber der Fassung vom 12.12.2026, 22:53
 
-> **Für die ausführende Session:** Dieser Plan ersetzt die Fassung von 22:53. Lies ihn vollständig neu, bevor du weitermachst. Hast du schon Tasks umgesetzt, gleiche sie mit dieser Liste ab. Wo die Spec unter `docs/superpowers/specs/` noch die alten Werte nennt (400 Aufgaben, G0 ab 5 Punkten), gilt dieser Plan; die Spec wird nachgezogen.
+> **Für die ausführende Session:** Dieser Plan ersetzt die Fassung von 22:53. Lies ihn vollständig neu, bevor du weitermachst. Hast du schon Tasks umgesetzt, gleiche sie mit dieser Liste ab. Bei Widersprüchen zwischen Spec und Plan gilt der Plan.
+>
+> **Nachtrag 13.12.2026, 00:15:** Die Spec unter `docs/superpowers/specs/` ist jetzt auf demselben Stand wie dieser Plan; bitte neu lesen. Im Plan kam nur ein Satz dazu: Bleibt G0 nach der Nachmessung mit Reserve A in der Grauzone, gilt `stopp` (Global Constraints, T15 Step 12). Am Code ändert das nichts; bereits erzeugte Task-Briefs bleiben gültig, nur der Runbook-Schritt in Task 15 bekommt diesen Satz.
 
 - **Messdesign**
   - Aufteilung Dev 100 · Test 560 · Reserve A 150 · Reserve B 150 statt 400 Testaufgaben (T1 Konstanten; T5 `Selection`, `select_tasks`, neu `subsample`).
   - Abgestimmt wird nur auf Dev. Vor den Testläufen friert eine Vorregistrierung Code, Prompt, Listen und Serverstart per Hash ein (T14 `freeze` und Schutz in `run`; T15 Step 8 bis 11).
-  - G0 gestuft in `weiter`, `weiter-angepasst`, `grauzone`, `stopp` mit `G0_FULL = 7.5`, `G0_REDUCED = 4.5`, `G0_STOP = 2.0`, `G0_HARD = 15.0` (T1; T13 `g0_decision` und Tests).
+  - G0 gestuft in `weiter`, `weiter-angepasst`, `grauzone`, `stopp` mit `G0_FULL = 7.5`, `G0_REDUCED = 4.5`, `G0_STOP = 2.0`, `G0_HARD = 15.0`; eine Grauzone wird einmal mit Reserve A nachgemessen, danach gilt sie als `stopp` (T1; T13 `g0_decision` und Tests; T15 Step 12).
   - K0 nur noch auf 150 Testaufgaben; neue Nebenbedingung K4s (Ideal-Karte ohne die Fix-Funktionen der Aufgabe) auf 280 (T1 `CONDITIONS`; T8 `strict`; T14).
   - K1 pro Aufgabe statt pro Repo, `--map-tokens` 3.000, 6.000, 12.000 (T1 `AIDER_MAP_TOKENS`; T9 `run_aider_map(repo_root, map_tokens)` ohne Standardwert; T14).
   - K3 mit Zusammenfassungen einmal pro Repo und Stationsauswahl pro Zeitabschnitt, Neuwahl bei unter 90 % überlebenden Stationen (T7 `bucket_commits` und `survival` statt `reference_commit`; T10 `llm_scores(..., summaries=None)`; T14).
@@ -47,7 +49,7 @@ Unverändert: T2, T3 und T6 sowie Linienbauer, Kartentext, Werkzeuge und Fixture
 - Ausgabe: bis zu 10 Funktionen im Format `datei.py::Klasse.methode` beziehungsweise `datei.py::funktion`.
 - Primärmetrik: Acc@5 auf Funktionsebene; ein Fall zählt nur, wenn alle Fix-Funktionen unter den ersten fünf Treffern liegen. Tokens pro Aufgabe = Summe von `prompt_tokens` und `completion_tokens` aller Aufrufe.
 - Schwere Fälle: kein Einstieg im Issue gefunden, oder Abstand vom Einstieg zur Fix-Funktion mindestens 3 Aufrufkanten.
-- G0 (Differenzen K4 − K1 in Prozentpunkten, gepaarte 90-%-Intervalle): **weiter** bei Δ ≥ 7,5 mit Intervall über 0 und K4 vor K3; **weiter-angepasst** bei 4,5 ≤ Δ < 7,5 mit Intervall über 0 und K4 vor K3, oder bei Δ auf schweren Fällen ≥ 15 mit Intervall über 0 und K4 vor K3; **stopp** bei Δ < 2 und Δ auf schweren Fällen < 10; sonst **grauzone**. Grauzone: Reserve A laufen lassen und einmal mit allen Daten neu entscheiden.
+- G0 (Differenzen K4 − K1 in Prozentpunkten, gepaarte 90-%-Intervalle): **weiter** bei Δ ≥ 7,5 mit Intervall über 0 und K4 vor K3; **weiter-angepasst** bei 4,5 ≤ Δ < 7,5 mit Intervall über 0 und K4 vor K3, oder bei Δ auf schweren Fällen ≥ 15 mit Intervall über 0 und K4 vor K3; **stopp** bei Δ < 2 und Δ auf schweren Fällen < 10; sonst **grauzone**. Grauzone: Reserve A laufen lassen und einmal mit allen Daten neu entscheiden; bleibt es Grauzone, gilt stopp.
 - Jeder Lauf wird vollständig als JSONL protokolliert, auch abgebrochene. Nichts wird nachträglich ausgeschlossen; Fehler zählen als Fehltreffer. Der Bericht nennt llama.cpp-Version, SHA-256 der GGUF-Datei, Git-Commit, Prompt-Hash und Hash der Testliste.
 
 ## Review Focus
@@ -1653,7 +1655,7 @@ Expected: Ergebnisse für 560 Aufgaben bei K1, K3 und K4, 150 bei K0, 280 bei K4
 - [ ] **Step 12: Auswerten und entscheiden**
 
 Run: `uv run liniennetz report --split test`
-Expected: Urteil `weiter`, `weiter-angepasst`, `grauzone` oder `stopp` in `report.md`. Bei `grauzone`: `run --split reserve_a --condition K1`, `K3` und `K4`, dann `report --split test --with-reserve` und einmal mit allen Daten entscheiden.
+Expected: Urteil `weiter`, `weiter-angepasst`, `grauzone` oder `stopp` in `report.md`. Bei `grauzone`: `run --split reserve_a --condition K1`, `K3` und `K4`, dann `report --split test --with-reserve` und einmal mit allen Daten entscheiden; lautet das Urteil wieder `grauzone`, gilt `stopp`.
 
 - [ ] **Step 13: G0-Memo schreiben und committen**
 
