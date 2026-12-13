@@ -5,7 +5,6 @@ must recognise by exit code 2 and the line cli.SERVER_DOWN.
 """
 
 import json
-import urllib.request
 
 import pytest
 
@@ -18,6 +17,7 @@ from liniennetz.harness.log import RunLogger
 from liniennetz.maps.model import build_map
 from liniennetz.pipeline import write_json
 from tests.helpers import SCORES, words
+from tests.test_mock_server import call
 from tests.test_pipeline import runnable
 
 
@@ -39,12 +39,6 @@ def strata():
     server = start("strata")
     yield server
     mock_server.stop(server)
-
-
-def post(server, path):
-    request = urllib.request.Request(f"{server.url}{path}", data=b"{}", headers={"Content-Type": "application/json"})
-    with urllib.request.urlopen(request, timeout=5) as response:
-        return json.load(response)
 
 
 def with_maps(tmp_path, iid="dev-1"):
@@ -119,13 +113,13 @@ def during_a_task(monkeypatch, action):
 def test_an_engine_unloaded_during_a_task_ends_the_run_with_the_marker_line(strata, tmp_path, capsys, monkeypatch):
     wd, cache = runnable(tmp_path, "dev-1")
     log = wd.runs("dev") / "K0" / "dev-1.jsonl"
-    done = during_a_task(monkeypatch, lambda n: n == 2 and post(strata, "/unload"))
+    done = during_a_task(monkeypatch, lambda n: n == 2 and call(strata, "/unload", {}))
     code, _, err = run(capsys, wd, cache, strata, "run", "--split", "dev", "--condition", "K0")
     marker, cause = err.splitlines()
     assert code == 2 and marker == cli.SERVER_DOWN and "HTTP 503" in cause
     assert not log.exists()  # the unfinished log is deleted, so the task starts afresh
     done()
-    post(strata, "/load")
+    call(strata, "/load", {})
     code, out, _ = run(capsys, wd, cache, strata, "run", "--split", "dev", "--condition", "K0")
     assert code == 0 and "K0: 1 Läufe (ok 1)" in out and RunLogger.finished(log)
 

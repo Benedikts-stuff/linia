@@ -86,25 +86,23 @@ Abschnitt 11, aus diesen Notizen.
      je Repo); `data/phase0/` etwa 5–7 GB (Straßennetze, Labels, Karten, Protokolle). Das sind rund 100 GB;
      150 GB lassen Luft, etwa für `cache/jedi` (siehe unten). Die Spec schätzt 50–100 GB für die Checkouts.
    - `cache/jedi/` wächst mit den Jedi-Suchen von `springe`; nach `graphs --resolver jedi` (Abschnitt 4) um
-     zweistellige GB. Nach einem solchen Neubau `rm -rf cache/jedi`.
+     zweistellige GB. Nichts räumt ihn von selbst auf: Nach einem solchen Neubau `rm -rf cache/jedi`, wenn kein
+     Befehl mehr läuft.
    - Aufräumen, falls der Platz knapp wird: Einen fehlenden Checkout baut `liniennetz` beim nächsten Bedarf aus dem
      Spiegel neu. Nach `graphs` braucht kein Schritt mehr die Checkouts, die nur Reserve B hat; nach den
      Testläufen (und gegebenenfalls Reserve A) keiner mehr. Nie während eines laufenden Befehls löschen.
      `cache/` nicht verschieben: Die Checkouts verweisen mit absolutem Pfad auf ihren Spiegel. Nach einem
-     Verschieben scheitert aider an ihnen, und K1 fällt auf PageRank zurück. Dieser Befehl gibt die `rm`-Zeilen
-     für die Checkouts aus, die weder Dev, Test noch Reserve A braucht; prüfen, dann mit `| sh` ausführen:
+     Verschieben scheitert aider an ihnen, und K1 fällt auf PageRank zurück. Die Prüfung `prune-trees` gibt die
+     `rm`-Zeilen für die Checkouts aus, die weder Dev, Test noch Reserve A braucht; prüfen, dann mit `| sh`
+     ausführen:
      ```bash
-     uv run python - <<'EOF'
-     from pathlib import Path
-     from liniennetz.pipeline import Workdir
-     wd = Workdir(Path("data/phase0"))
-     needed = {f"{task.repo.replace('/', '__')}@{task.base_commit[:12]}"
-               for split in ("dev", "test", "reserve_a") for task in wd.tasks(split)}
-     for tree in sorted(Path("cache/trees").iterdir()):
-         if tree.name not in needed:
-             print(f"rm -rf {tree}")
-     EOF
+     uv run python -m liniennetz.rig.checks prune-trees
+     uv run python -m liniennetz.rig.checks prune-trees | sh   # erst nach dem Prüfen
      ```
+     Erwartet: je Checkout eine Zeile `rm -rf cache/trees/<owner>__<repo>@<commit>` und als letzte Zeile
+     `# N Checkouts, die weder Dev, Test noch Reserve A braucht: zusammen … GB`. Die Prüfungen in
+     `src/liniennetz/rig/checks.py` lesen Arbeitsverzeichnis, Cache und Server wie die CLI (`--work`, `--cache`,
+     `--server`, gleiche Standardwerte); `uv run python -m liniennetz.rig.checks --help` nennt alle.
 6. Strata-Stand prüfen, ohne GPU:
    ```bash
    git -C ~/strata rev-parse HEAD
@@ -149,6 +147,18 @@ Start in `tmux`:
 ```bash
 rig/start-strata.sh
 ```
+
+Erwartet: zuerst fünf Zeilen,
+```text
+Strata:       a72b5ff …
+Konfiguration …/rig/strata-qwen4-liniennetz.json, Port 8080
+Server-Log    …/liniennetz-rig/logs/server-<Zeit>.log
+Engine-Log    …/strata-packs/strata-qwen4-liniennetz.log (ab Byte …)
+Bereit?       uv run python -m liniennetz.rig.ready --env …/liniennetz-rig/current-start.env
+```
+danach die Ausgabe von `server.py`, während die Engine lädt. Bricht das Skript vorher mit Exit-Code 1 ab, nennt die
+letzte Zeile den Grund (eine Datei oder `nvidia-smi` fehlt, ein Control-Vector, eine `*.shared-settings.json`, ein
+Prozess auf der GPU oder ein belegter Port).
 
 `rig/start-strata.sh` startet `server.py` wie `start.sh qwen4-strata` und unterscheidet sich nur hier:
 - Die Umgebung ist leer (`env -i`); gesetzt sind nur die Variablen aus `start.sh` sowie `STRATA_NO_PRESET=1`
@@ -200,32 +210,37 @@ Erwartet: jede Zeile `[OK  ]` und am Ende `BEREIT`. Die Prüfung wartet bis zu 3
 
 `[FAIL]` heißt: nicht messen, sondern Abschnitt 12 lesen. `[WARN]` heißt: Eine erwartete Startzeile fehlt.
 Die Prüfungen beruhen auf dem Strata-Quellcode, nicht auf einem Lauf. Lies dann die Zeile im Log nach.
-Wenn alles andere stimmt, die Abweichung in den Memo-Notizen festhalten und ohne `--strict` weitermachen.
+Wenn alles andere stimmt, die Abweichung in den Memo-Notizen festhalten und ohne `--strict` weitermachen. Die
+Nachtschleife prüft streng (Abschnitt 9); mit einer so hingenommenen Warnung läuft sie nur mit `STRICT=0`.
 
 Gezielt neu laden, ohne `server.py` zu beenden:
 
 ```bash
-curl -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/load
+curl -s -w '\nHTTP %{http_code}\n' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/load
 ```
+
+Erwartet: Der Aufruf kehrt erst zurück, wenn die Engine geladen ist (Minuten), letzte Zeile `HTTP 200`. Bei
+`HTTP 503` steht der Grund darüber (Abschnitt 12).
 
 ## 3. Durchsatz und Werkzeugaufrufe (Plan Step 1–2)
 
 ```bash
+SERVER_LOG=$(sed -n 's/^SERVER_LOG=//p' ~/liniennetz-rig/current-start.env)   # das Server-Log dieses Starts
+before=$(grep -c repaired "$SERVER_LOG")
 uv run liniennetz probe-tools
+echo "Reparaturen in der Probe: $(( $(grep -c repaired "$SERVER_LOG") - before ))"
 ```
 
-Erwartet: `Gültige Werkzeugaufrufe (native): 19 von 20` oder mehr, dazu `Tokens pro Sekunde: …` (Spec W1).
+Erwartet: `Gültige Werkzeugaufrufe (native): 19 von 20` oder mehr, dazu `Tokens pro Sekunde: …` (Spec W1), und
+zuletzt `Reparaturen in der Probe: 0` oder eine kleine Zahl.
 - **Ein Slot, Abweichung von Spec W1 fürs Memo.** Die Spec vergleicht den Durchsatz mit einem und mit zwei Slots.
   Strata bedient alle Anfragen nacheinander (eine Engine, eine Warteschlange); zwei Slots würden die Fensterformen
   und damit die Dekodierung ändern. Gemessen wird darum nur ein Slot, und alle Läufe nutzen `--workers 1`, das
   `freeze` festhält.
 - **Reparaturen.** Strata repariert unsaubere Werkzeugaufrufe, etwa Namensvorsätze oder fehlende
-  Schlusstags. Ein reparierter Aufruf zählt in der Probe als gültig. Gleich nach der Probe prüfen:
-  ```bash
-  grep -c "repaired" ~/liniennetz-rig/logs/server-*.log
-  ```
-  Bei mehr als 0 die Zahl in die Memo-Notizen schreiben. Die Reparatur wirkt in allen Bedingungen gleich und
-  verfälscht den Vergleich nicht.
+  Schlusstags. Ein reparierter Aufruf zählt in der Probe als gültig. Gezählt wird nur im Server-Log dieses Starts
+  und nur, was während der Probe dazukam. Bei mehr als 0 die Zahl in die Memo-Notizen schreiben. Die Reparatur
+  wirkt in allen Bedingungen gleich und verfälscht den Vergleich nicht.
 - **Weniger als 19 gültig.** Die CLI meldet `Weniger als 19 gültig: …`. Zuerst `family` und Template prüfen
   (Abschnitt 2). Dann `uv run liniennetz --tool-protocol text probe-tools`. Dieses Protokoll gilt dann für alle
   Befehle, die das Modell fragen: `--tool-protocol text` auch bei `maps --kind K3`, `run --split dev`,
@@ -265,25 +280,17 @@ Erwartet:
     - `Zu wenig Belege: …`: die Stichprobe vergrößern, bis das Repo mindestens 30 aufgelöste Stellen hat, etwa
       `uv run liniennetz check-edges --sample 300`, dann nach dem neuen Gesamturteil entscheiden. Bleiben es zu
       wenige, den Jedi-Bau messen wie im nächsten Punkt.
-    - `… unter 0.80: … zuerst an einem Checkout zeitlich messen, dann entscheiden.`: Den Jedi-Bau für einen
-      Checkout dieses Repos messen:
+    - `… unter 0.80: … zuerst an einem Checkout zeitlich messen, dann entscheiden.`: Den Jedi-Bau für den
+      Checkout der Aufgabe messen, die `check-edges` in Klammern hinter dem Repo nennt:
       ```bash
-      TREE=cache/trees/OWNER__REPO@COMMIT   # Platzhalter: der Checkout der genannten Aufgabe, siehe ls cache/trees
-      time uv run python - "$TREE" <<'EOF'
-      import sys
-      from pathlib import Path
-      import jedi
-      from liniennetz.graph.build import build_graph
-      jedi.settings.cache_directory = str(Path("cache/jedi").resolve())  # wie die CLI: unter cache/
-      graph = build_graph(Path(sys.argv[1]), "jedi")
-      print(f"{len(graph.nodes)} Knoten, {sum(map(len, graph.edges.values()))} Kanten")
-      EOF
+      uv run python -m liniennetz.rig.checks time-jedi AUFGABE   # Platzhalter: die instance_id aus der Zeile
       ```
-      Passt diese Zeit mal der Zahl der Checkouts (Abschnitt 1), geteilt durch die Prozesse von `--jobs`, in die
-      verfügbare Zeit, dann alle Straßennetze mit Jedi neu bauen:
+      Erwartet: eine Zeile `<repo> (<Aufgabe>): Straßennetz mit Jedi in … s, … Knoten, … Kanten`. Jedis Cache
+      landet wie bei der CLI unter `cache/jedi`. Passt diese Zeit mal der Zahl der Checkouts (Abschnitt 1), geteilt
+      durch die Prozesse von `--jobs`, in die verfügbare Zeit, dann alle Straßennetze mit Jedi neu bauen:
       `uv run liniennetz graphs --resolver jedi`. Die CLI sagt danach, dass `labels --force` und
       `maps --kind … --force` folgen müssen. Sonst den Namensgraphen behalten und beide Werte in die Memo-Notizen.
-      Nach einem Jedi-Neubau `rm -rf cache/jedi`.
+      Nach einem Jedi-Neubau `rm -rf cache/jedi` (Abschnitt 1, Punkt 5), wenn kein Befehl mehr läuft.
 - `labels`: die Tabelle `Anteil schwerer Fälle je Repo`.
 - `labels --sample 20`: Bei mindestens 18 von 20 Dev-Aufgaben stimmen `Einstiege`, `Fix-Funktionen` und `Weg`
   beim Lesen von Issue und Patch. Fehler notieren; bei mehr als 2 Fehlern die Regeln in Task 5 oder 6 nachschärfen
@@ -305,29 +312,15 @@ uv run liniennetz maps --kind K4s
 ```
 
 **Vor K3: Zählt der Server lange Dateien?** Die K3-Zusammenfassungen zählen jede Datei zuerst ganz (Zeitlimit
-60 s je Zählung). Dieser Befehl zählt die drei größten Python-Dateien je Repo:
+60 s je Zählung). Diese Prüfung zählt die drei größten Python-Dateien eines Checkouts je Repo:
 
 ```bash
-uv run python - <<'EOF'
-import time
-from pathlib import Path
-from liniennetz.harness.llm import llama_token_counter
-count = llama_token_counter("http://localhost:8080")
-trees = {}
-for tree in sorted(Path("cache/trees").iterdir()):
-    trees.setdefault(tree.name.split("@")[0], tree)  # ein Checkout je Repo
-for repo, tree in sorted(trees.items()):
-    files = sorted((p for p in tree.rglob("*.py") if p.is_file()), key=lambda p: p.stat().st_size)
-    for path in files[-3:]:
-        start = time.perf_counter()
-        tokens = count(path.read_text(encoding="utf-8", errors="replace"))
-        print(f"{repo} {path.relative_to(tree)}: {path.stat().st_size // 1024} KiB, {tokens} Tokens, "
-              f"{time.perf_counter() - start:.1f} s")
-EOF
+uv run python -m liniennetz.rig.checks long-files
 ```
 
-Erwartet: eine Zeile je Datei, jede in wenigen Sekunden. Endet der Befehl mit einem Fehler oder dauert eine Datei
-an die 60 s, K3 nicht bauen: Das ist eine Harness-Änderung vor dem Freeze. Dann:
+Erwartet: eine Zeile je Datei, `<repo> <Datei>: … KiB, … Tokens, … s`, jede in wenigen Sekunden. Endet die Prüfung
+mit einem Fehler (Exit-Code 2: Server nicht erreichbar, auch nach 60 s ohne Antwort) oder dauert eine Datei an die
+60 s, K3 nicht bauen: Das ist eine Harness-Änderung vor dem Freeze. Dann:
 
 ```bash
 uv run liniennetz maps --kind K3
@@ -343,23 +336,16 @@ Erwartet nach jedem `maps` (Ruling 28):
     nennen;
   - die mittleren Stationszahlen von K1, K3 und K4 liegen höchstens 10 % auseinander, sonst die Ursache klären.
 - `K1-Quelle: aider …, pagerank …` (Ruling 32). Der Anteil von PageRank unter den **Testaufgaben** zählt; über 5 %
-  vor dem Freeze untersuchen. Dieser Befehl zeigt Quelle und Aider-Version je Split:
+  vor dem Freeze untersuchen. Diese Prüfung zeigt Quelle und Aider-Version je Split, urteilt über den Anteil und
+  nennt, warum PageRank einsprang:
   ```bash
-  uv run python - <<'EOF'
-  from collections import Counter
-  from pathlib import Path
-  from liniennetz.pipeline import Workdir, read_json
-  wd = Workdir(Path("data/phase0"))
-  for split in ("dev", "test", "reserve_a"):
-      tasks = wd.tasks(split)
-      maps = [read_json(wd.map_file("K1", task.instance_id)) for task in tasks]
-      sources = Counter(f"{m.get('source')} {m.get('aider_version')}" for m in maps)
-      pagerank = sum(m.get("source") == "pagerank" for m in maps)
-      print(f"{split}: {dict(sources)}, PageRank {100 * pagerank / max(1, len(tasks)):.1f} %")
-  EOF
-  grep '"source": "pagerank"' data/phase0/maps/K1/build.jsonl | head -n 3   # das Feld error sagt, warum
+  uv run python -m liniennetz.rig.checks k1-sources
   ```
-  Erwartet: `aider 0.86.2` bei fast allen Aufgaben, keine andere Aider-Version.
+  Erwartet: je Split eine Zeile wie `test: aider 0.86.2 559, pagerank – 1; PageRank 0.2 % (1 von 560)` (`–`: aider
+  lieferte keine Rangfolge, `fehlt`: keine Karte), fast überall `aider 0.86.2`; dann
+  `PageRank unter den Testaufgaben: … höchstens 5 %.`, sonst `… mehr als 5 %: vor dem Freeze untersuchen`. Eine Zeile
+  `Karten mit einer anderen Aider-Version als 0.86.2: …` darf es nicht geben (Ruling 43). Unter
+  `Warum PageRank (bis zu 3 Karten):` steht der Fehler aus `data/phase0/maps/K1/build.jsonl`.
 - **Alle Karten einmal vor dem Freeze bauen und danach nie neu**, auch nicht mit `--force` (Ruling 40): Aiders
   Rangfolge schwankt von Lauf zu Lauf leicht in der Reihenfolge, und K3 hängt vom Server ab. Der Freeze hält je Split
   (Test, Reserve A) und Kartenart einen SHA-256 der Kartendateien fest; `run` verweigert auf Test und den Reserven
@@ -367,20 +353,10 @@ Erwartet nach jedem `maps` (Ruling 28):
 - **K3 je Zeitabschnitt.** K3 wählt die Stationen einmal je Zeitabschnitt (3 je Repo). Hat eine solche Auswahl
   weniger als k Stationen, ist K3 im Nachteil, und „K4 vor K3" wird leichter erfüllt. Prüfen:
   ```bash
-  uv run python - <<'EOF'
-  from pathlib import Path
-  from liniennetz.maps.model import choose_k
-  from liniennetz.pipeline import Workdir, read_json
-  wd = Workdir(Path("data/phase0"))
-  task_at = {task.base_commit: task for split in ("dev", "test", "reserve_a") for task in wd.tasks(split)}
-  for path in sorted((wd.root / "maps" / "K3" / "selections").glob("*.json")):
-      pick = read_json(path)
-      functions = len(wd.graph(task_at[pick["commit"]].instance_id).non_test_ids())
-      k = min(choose_k(functions), functions)
-      print(f"{path.stem}: {len(pick['scores'])} von k = {k}{'' if len(pick['scores']) >= k else ' (zu wenige)'}")
-  EOF
+  uv run python -m liniennetz.rig.checks k3-selections
   ```
-  Jede Zeile mit `(zu wenige)` in die Memo-Notizen; sind es mehrere, vor dem Freeze klären (Antworten im
+  Erwartet: je Auswahl eine Zeile `<repo>@<commit>: … von k = …`, zuletzt `Auswahlen mit zu wenigen Stationen: 0 von
+  …`. Jede Zeile mit `(zu wenige)` in die Memo-Notizen; sind es mehrere, vor dem Freeze klären (Antworten im
   Build-Protokoll `data/phase0/maps/K3/build.jsonl`, Schritt `selection`).
 - `coverage`: eine Tabelle mit K1, K3, K4, K4s und K4-Vergangenheit, je mit dem Anteil der Aufgaben und dem Anteil
   der Fix-Funktionen (Ruling 34). Deckt K4 nicht mehr ab als K1, vor den Agentenläufen die Definition der
@@ -398,11 +374,12 @@ K3 fasst jede Datei einmal pro Repo zusammen und braucht die meiste GPU-Zeit die
    ```
 2. **Wiederholbarkeit über einen Engine-Neustart.** Die Engine neu laden und den Kanarienvogel vergleichen:
    ```bash
-   curl -X POST -d '{}' http://127.0.0.1:8080/unload
-   curl -X POST -d '{}' http://127.0.0.1:8080/load
+   curl -s -w '\nHTTP %{http_code}\n' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/unload
+   curl -s -w '\nHTTP %{http_code}\n' -X POST -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:8080/load
    uv run python -m liniennetz.rig.ready --env ~/liniennetz-rig/current-start.env --canary ~/liniennetz-rig/canary.json
    ```
-   - Erwartet: `[OK  ] kanarienvogel: gleich der Referenz`.
+   - Erwartet: Beide `curl` enden mit `HTTP 200`; `/load` kehrt erst zurück, wenn die Engine wieder geladen ist. Die
+     Prüfung endet mit `[OK  ] kanarienvogel: gleich der Referenz` und `BEREIT`.
    - Weicht er ab, ist die Engine über Neustarts nicht bitgleich. Die Messung bleibt gültig, weil alle
      Bedingungen gepaart laufen, wird aber verrauschter.
    - In dem Fall in den Memo-Notizen festhalten und die Nachtschleife mit `CANARY=` laufen lassen, also ohne
@@ -431,35 +408,11 @@ K3 fasst jede Datei einmal pro Repo zusammen und braucht die meiste GPU-Zeit die
      darum nicht an.
 4. **Pilot-Diagnose** aus den Protokollen unter `data/phase0/runs/dev/`:
    ```bash
-   uv run python - <<'EOF'
-   import json
-   from collections import Counter
-   from pathlib import Path
-   columns = ("Läufe", "Aufrufe", "length", "abgeschnitten", "Cache leer", "Fehler:", "llm_error")
-   counts = Counter()
-   for log in sorted(Path("data/phase0/runs/dev").glob("*/*.jsonl")):
-       condition = log.parent.name
-       for line in log.read_text(encoding="utf-8").splitlines():
-           try:
-               event = json.loads(line)
-           except json.JSONDecodeError:
-               continue  # die letzte Zeile eines Laufs, der gerade schreibt
-           if event["kind"] == "call":
-               meta = event.get("meta") or {}
-               counts[condition, "Aufrufe"] += 1
-               counts[condition, "length"] += event["finish_reason"] == "length"
-               counts[condition, "abgeschnitten"] += "cut_off" in json.dumps(meta.get("strata_unread_tool_markup"))
-               counts[condition, "Cache leer"] += event["step"] > 1 and meta.get("cached_tokens") == 0
-           elif event["kind"] == "tool":
-               counts[condition, "Fehler:"] += any(row.startswith("Fehler:") for row in event["result"].splitlines())
-           elif event["kind"] in ("llm_error", "result"):
-               counts[condition, "llm_error" if event["kind"] == "llm_error" else "Läufe"] += 1
-   print("| Bedingung | " + " | ".join(columns) + " |")
-   for condition in sorted({condition for condition, _ in counts}):
-       print(f"| {condition} | " + " | ".join(str(counts[condition, column]) for column in columns) + " |")
-   EOF
+   uv run python -m liniennetz.rig.checks pilot
    ```
-   Die Spalten:
+   Erwartet: eine Tabelle `| Bedingung | Läufe | Aufrufe | length | abgeschnitten | Cache leer | Fehler: | llm_error |`
+   mit einer Zeile je Bedingung, `Läufe` 100 je Bedingung; eine Zeile, die ein laufender Lauf gerade schreibt, zählt
+   nicht. Die Spalten:
    - `length`: Aufrufe mit `finish_reason` `length`, also am Limit von 1.024 Tokens je Aufruf abgeschnitten, auch
      bei `antworte`. Mehr als vereinzelt: Antworten zu lang; vor dem Freeze klären (zählt als Format-Änderung).
    - `abgeschnitten`: davon die Aufrufe, bei denen Strata einen angefangenen Werkzeugaufruf verwarf
@@ -506,6 +459,15 @@ Befehl mit einem Serverausfall (Exit-Code 2), nach dem Neuladen derselbe Befehl:
    - Startbefehl und Umgebung von Server und Engine
    - die Antworten von `/health`, `/props` und `/metrics` sowie die Startzeile der Engine
 
+   Erwartet: `rig/record.sh` listet die Dateien in `~/liniennetz-rig/record`, und `chat-template-check.txt` sagt
+   `chat_template.jinja = gepinntes Qwen4-Template (33d8fe1cbc49…)`. Steht dort `ABWEICHUNG: …`, nicht einfrieren:
+   Das Pack hat nicht das gepinnte Qwen4-Template (Abschnitt 1, Punkt 6), und alles, was das Modell seither
+   beantwortet hat, lief womöglich mit einem anderen Template. Das gepinnte Template wiederherstellen, Strata neu
+   starten und prüfen (Abschnitt 2), dann die Schritte neu, die das Modell fragen: Probe (Abschnitt 3), K3 samt
+   Abdeckung (`maps --kind K3 --force`, `coverage --force`, Abschnitt 5), Dev-Pilot
+   (`run --split dev --condition all --force`, Abschnitt 6) und Determinismus (`check-determinism --force`,
+   Abschnitt 7); danach erneut aufzeichnen.
+
    Danach nichts mehr in `~/liniennetz-rig/record` ändern: `freeze` hasht das Verzeichnis.
 3. Einfrieren:
    ```bash
@@ -522,6 +484,10 @@ Befehl mit einem Serverausfall (Exit-Code 2), nach dem Neuladen derselbe Befehl:
      --workers 1
    git add data/phase0/preregistration.md && git commit -m "Vorregistrierung Phase 0"
    ```
+   Erwartet: `SHA-256 der Modelldateien und Anhänge wird berechnet; …`, nach einigen Minuten
+   `Vorregistrierung geschrieben: data/phase0/preregistration.md` und
+   `Jetzt committen: git add data/phase0/preregistration.md && git commit -m "Vorregistrierung Phase 0"`, was die
+   letzte Zeile des Blocks tut. Danach ist `git status --short` leer.
    - `freeze` hasht jede Datei und jedes Verzeichnis (`--gguf` mehrfach; das dauert Minuten). Das Pack-Verzeichnis
      enthält auch den Tokenizer und das Chat-Template. Mit `--primary hard` freezen, falls der Dev-Pilot das ergab
      (Abschnitt 6); mit `--tool-protocol text`, falls die Probe das ergab (Abschnitt 3).
@@ -537,9 +503,12 @@ Befehl mit einem Serverausfall (Exit-Code 2), nach dem Neuladen derselbe Befehl:
    (also weder Code, Prompts, Konfiguration noch Startskript), keine Liste unter `data/phase0/` und nichts an Strata.
    Notizen kommen in die Memo-Notizen außerhalb des Repos (Abschnitt 0); `docs/g0-memo.md` entsteht erst in
    Abschnitt 11. `run` verweigert auf `test` und den Reserven den Start (Exit-Code 1) in diesen Fällen:
-   - das Repo hat uncommittete Änderungen, auch eine neue Datei (`Uncommittete Änderungen …: erst committen.`);
+   - das Repo hat uncommittete Änderungen, auch eine neue Datei (`Start verweigert: Uncommittete Änderungen (…).
+     Nach dem Freeze ändert sich im Repo nichts mehr: die Änderung zurücknehmen oder beiseitelegen …`);
    - Dateien außerhalb von `data/phase0/` haben sich seit dem eingefrorenen Commit geändert, auch durch einen
-     Commit (`… seit dem eingefrorenen Commit … geändert; neu einfrieren.`);
+     Commit (`Start verweigert: … seit dem eingefrorenen Commit … geändert. Nach dem Freeze …`);
+   - nur die Vorregistrierung aus Punkt 3 ist noch nicht committet (`Start verweigert: Die Vorregistrierung
+     data/phase0/preregistration.md ist nicht committet. …`);
    - die Split-Datei hat einen anderen Hash;
    - eine Option widerspricht den eingefrorenen Werten (`--tool-protocol`, `--reasoning-effort`, `--workers`) oder
      der Tokenzähler einem anderen Endpunkt;
@@ -547,9 +516,9 @@ Befehl mit einem Serverausfall (Exit-Code 2), nach dem Neuladen derselbe Befehl:
      (`Die Karten … von test weichen vom Freeze ab …`, `… keinen SHA-256 der Karten … von test`);
    - im Ordner liegen Protokolle eines früheren Freezes oder eines anderen Prompts, oder `--force` ist gesetzt.
 
-   In den ersten beiden Fällen weder committen noch neu einfrieren, auch wenn die Meldung das sagt: Ein neuer Freeze
-   verwirft alle fertigen Testläufe. Neu eingefroren wird nur nach einem Fehler im Harness (Abschnitt 9). Die
-   Änderung stattdessen beiseitelegen, bis Abschnitt 10 fertig ist:
+   In den ersten beiden Fällen weder committen noch neu einfrieren: Ein neuer Freeze startet alle Läufe auf Test und
+   den Reserven von vorn. Neu eingefroren wird nur nach einem Fehler im Harness (Abschnitt 9). Die Änderung
+   stattdessen beiseitelegen, bis Abschnitt 10 fertig ist, wie die Meldung sagt:
    ```bash
    # Commits seit der Vorregistrierung zurücknehmen; ihr Inhalt bleibt als Änderung erhalten
    git reset --soft "$(git log -n 1 --format=%H -- data/phase0/preregistration.md)"
@@ -559,6 +528,12 @@ Befehl mit einem Serverausfall (Exit-Code 2), nach dem Neuladen derselbe Befehl:
    Dann `rig/night.sh` mit denselben Optionen neu starten; die fertigen Läufe bleiben gültig. `git stash -u` lässt
    die von Git ignorierten Ordner `data/phase0/` und `cache/` unberührt. In Abschnitt 11 holt `git stash pop` die
    Änderung zurück.
+
+   **Ausnahme: die Vorregistrierung selbst.** Nennt die Meldung nur `data/phase0/preregistration.md` (`Die
+   Vorregistrierung … ist nicht committet`), fehlt nur der Commit aus Punkt 3, etwa nach `freeze --force` wegen eines
+   Fehlers im Harness. Dann nicht beiseitelegen, denn das nähme den Freeze zurück (nach einem Harness-Fix liefen die
+   Testläufe sonst unter dem alten Freeze mit dem bekannten Fehler weiter), sondern committen, wie die Meldung sagt:
+   `git add data/phase0/preregistration.md && git commit -m "Vorregistrierung Phase 0"`.
 
 ## 9. Testläufe (Plan Step 11)
 
@@ -577,21 +552,28 @@ rig/night.sh --split test --condition all
 ```
 
 `rig/night.sh` arbeitet so:
-1. Bereitschaftsprüfung mit Kanarienvogel, dann `liniennetz run` bis zum Ende.
+1. Bereitschaftsprüfung, streng (`--strict`) und mit Kanarienvogel, dann `liniennetz run` bis zum Ende.
 2. Wiederholt wird nur nach einem Serverausfall: `run` endet mit Exit-Code 2 und gibt zuerst die Zeile
    `Serverausfall: Lauf abgebrochen; ein neuer Start setzt fort.` aus, darunter die Ursache. So meldet die CLI jeden
    Ausfall: Server nicht erreichbar, Engine nicht geladen, Engine während einer Aufgabe neu gestartet (der
    Engine-Zähler `gen` hat sich geändert) und Tokenzähler nicht erreichbar.
 3. Dann lädt die Schleife die Engine neu (`POST /load`). Läuft `server.py` nicht mehr, startet sie es neu
    (`rig/start-strata.sh --background`).
-4. Danach prüft sie erneut und setzt fort. `run` löscht unfertige Protokolle und wiederholt diese Aufgaben.
+4. Danach prüft sie erneut, wieder streng, und setzt fort. `run` löscht unfertige Protokolle und wiederholt diese
+   Aufgaben. Fehlt nach dem Neustart etwa `deterministic mode ON` oder der exakte Bit-Plane-LM-Kopf (beides ändert
+   die Dekodierung), ist das eine Warnung, und die Schleife hält an (Exit-Code 4; Ruling 48).
 5. Jeder andere Ausgang hält die Schleife an: eine Verweigerung (Exit-Code 1, die Meldung sagt warum) und eine 2 ohne
-   die Zeile `Serverausfall:` (falsche Optionen). Nach mehr als 3 Ausfällen in einem Aufruf hält sie ebenfalls an
-   (`MAX_RESTARTS`); dann das Engine-Log lesen. `--force` und `--server` nimmt sie nicht an (Port über `PORT`).
+   die Zeile `Serverausfall:` (falsche Optionen). Nach mehr als 3 Ausfällen in Folge, zwischen denen kein Lauf fertig
+   wurde, hält sie ebenfalls an (`MAX_RESTARTS`, Exit-Code 3); dann das Engine-Log lesen. Ein Versuch, der einen Lauf
+   beendet, setzt diesen Zähler zurück, so dass vereinzelte Ausfälle über mehrere Nächte die Schleife nicht anhalten
+   (Ruling 48). Fertig heißt: Das Protokoll des Laufs unter `data/phase0/runs/` hat ein Ergebnis. `--force` und
+   `--server` nimmt sie nicht an, auch nicht abgekürzt wie `--forc` (Port über `PORT`).
 
-Alle Ausgaben stehen in `~/liniennetz-rig/logs/run-*.log`.
+`STRICT=0 rig/night.sh …` prüft nur auf `[FAIL]`, etwa nach einer in Abschnitt 2 bewusst hingenommenen Warnung; dann
+morgens die Warnungen lesen (unten). Alle Ausgaben stehen in `~/liniennetz-rig/logs/run-*.log`.
 
-Morgens prüfen; die betroffenen Aufgaben in die Memo-Notizen schreiben, nicht ins Repo, sonst nichts ansehen:
+Morgens prüfen; die Zahlen in die Memo-Notizen schreiben, nicht ins Repo, sonst nichts ansehen. Die Befehle zählen
+Zeilen in den Logs, Aufgaben nennen sie nicht:
 
 ```bash
 LOGS="$HOME/strata-packs/strata-qwen4-liniennetz.log $HOME/liniennetz-rig/logs/server-*.log"
@@ -600,9 +582,22 @@ for p in "non-finite" 'ended as "length"' "repaired" "shortened to" "the engine 
   printf '%-26s %s\n' "$p" "$(cat $LOGS | grep -c -- "$p")"
 done
 grep -h -A1 '^Serverausfall:' ~/liniennetz-rig/logs/run-*.log   # jeder Ausfall mit seiner Ursache
+grep -hE '^\[(WARN|FAIL)\]' ~/liniennetz-rig/logs/run-*.log      # Warnungen und Fehler der Bereitschaftsprüfungen
 ```
 
-Erwartet: Ergebnisse für 560 Aufgaben bei K1, K3 und K4, 150 bei K0 und 280 bei K4s.
+Erwartet (die Zählungen laufen über alle Nächte, also mit der Vornacht vergleichen):
+- `non-finite`, `shortened to` und `no VRAM for the`: 0. Strata kürzt nie den Prompt, nur `max_tokens`, und das
+  erst, wenn Prompt und `max_tokens` nicht in die 262k Tokens Kontext passen.
+- `the engine had stopped` und `starting again`: 0, außer nach einem Ausfall (Zeilen `Serverausfall:`).
+- `ended as "length"` und `repaired`: etwa so häufig je Lauf wie im Dev-Pilot (Spalte `length`, Abschnitt 6) und in
+  der Probe (Abschnitt 3).
+- `400 invalid request`, `400 malformed` und `500 internal error`: 0 oder vereinzelt. Jede ist ein `llm_error` eines
+  Laufs; drei in Folge beenden ihn mit Status `error`. Mehr als vereinzelt: Engine-Log lesen.
+- `Serverausfall:`: je Ausfall die Meldung und darunter ihre Ursache.
+- `[WARN]` und `[FAIL]`: keine Zeile, außer die Schleife hat danach angehalten (Abschnitt 12). Mit `STRICT=0` jede
+  Warnung in die Memo-Notizen (Abschnitt 11, Engine-Details).
+
+Am Ende: Ergebnisse für 560 Aufgaben bei K1, K3 und K4, 150 bei K0 und 280 bei K4s (`K…: N Läufe (…)` von `run`).
 
 **Fehler im Harness.** Nur dafür wird neu eingefroren. Zeigt sich ein Fehler im Harness, wird er behoben und
 committet, dann neu eingefroren (Abschnitt 8 mit `freeze --force`, neue Vorregistrierung committen), und alle
@@ -634,13 +629,23 @@ rig/night.sh --split reserve_a --condition K4
 uv run liniennetz report --split test --with-reserve
 ```
 
-Dann wird einmal mit allen Daten entschieden. Lautet das Urteil wieder `grauzone`, gilt `stopp`.
+Erwartet: Jeder Aufruf von `rig/night.sh` endet mit `K1: 150 Läufe (…)` (K3, K4 ebenso) und `Lauf vollständig`;
+der Bericht nennt `- splits: test+reserve_a` und ein Urteil. Dann wird einmal mit allen Daten entschieden. Lautet das
+Urteil wieder `grauzone`, gilt `stopp`.
 
 ## 11. G0-Memo (Plan Step 13)
 
+Wurde nach dem Freeze etwas beiseitegelegt (Abschnitt 8, Punkt 4), zuerst das zurückholen, noch bevor
+`docs/g0-memo.md` existiert: Liegt dort schon ein Memo, scheitert `git stash pop` an einer beiseitegelegten Fassung
+(der Stash bleibt dann erhalten).
+
+```bash
+git stash list   # ein Eintrag je Beiseitelegen; ein pop holt nur den jüngsten
+git stash pop    # so oft wie Einträge aus Abschnitt 8
+```
+
 Erst jetzt, nach Abschnitt 10, `docs/g0-memo.md` anlegen, aus den Memo-Notizen
-(`~/liniennetz-rig/memo-notizen.md`). Wurde nach dem Freeze etwas beiseitegelegt (Abschnitt 8, Punkt 4), holt es
-`git stash pop` jetzt zurück. Das Memo hat höchstens zwei Seiten:
+(`~/liniennetz-rig/memo-notizen.md`). Das Memo hat höchstens zwei Seiten:
 - Ergebnistabelle aus `report.md`, Urteil mit Begründung.
 - Abdeckung (Abschnitt 5) und Auffälligkeiten aus Labels (Abschnitt 4) und Dev-Pilot (Abschnitt 6).
 - Determinismus (Abschnitt 7) und Kanarienvogel (Abschnitt 6).
@@ -661,7 +666,7 @@ git add docs/g0-memo.md && git commit -m "G0-Memo"
 | Symptom | Wahrscheinliche Ursache | Was tun |
 |---|---|---|
 | Verbindung abgelehnt direkt nach dem Start | Engine lädt noch (Strata öffnet den Port erst nach READY) | warten; die Bereitschaftsprüfung wartet bis zu 30 min |
-| `/health` zeigt `"loaded": false` | Engine tot | `curl -X POST …/load`; Ende des Engine-Logs lesen |
+| `/health` zeigt `"loaded": false` | Engine tot | `POST /load` wie in Abschnitt 2; Ende des Engine-Logs lesen |
 | 503 „stopped 3 times in 10 minutes" | Absturzschleife | Ursache im Engine-Log beheben, `server.py` neu starten |
 | Start bricht nach Speichermangel ab | VRAM zu knapp oder ein anderer GPU-Prozess | GPU freimachen; `--max-context` senken (98.304 reicht für 64k + 1k), nicht den Experten-Cache |
 | `[FAIL] family` | `chat_template.jinja` im Pack fehlt oder ist nicht das Qwen4-Template | Hash prüfen (Abschnitt 1); vor dem Freeze beheben |
@@ -673,10 +678,13 @@ git add docs/g0-memo.md && git commit -m "G0-Memo"
 | `[FAIL] kanarienvogel` nach einem Neustart | Engine nicht bitgleich über Neustarts, oder Build oder Konfiguration geändert | Startzeile und `/metrics` mit dem Freeze vergleichen; ist nichts geändert, Abschnitt 6, Punkt 2 |
 | 400 mit Engine-Meldung mitten im Lauf | Engine-Fehler kurz vor dem Ende des Prozesses | `run` erkennt den Neustart am Ende der Aufgabe (Engine-Zähler) und wiederholt sie |
 | `run` endet mit Exit-Code 2 ohne die Zeile `Serverausfall:` | Tippfehler in den Optionen (argparse nutzt auch Exit-Code 2) | Befehl prüfen; `rig/night.sh` hält in diesem Fall an |
-| `run` verweigert nach dem Freeze mit `Uncommittete Änderungen …` oder `… seit dem eingefrorenen Commit … geändert; neu einfrieren.` | Im Repo hat sich seit dem Freeze etwas geändert, etwa ein neues oder committetes `docs/g0-memo.md` | Nicht neu einfrieren und nicht committen: Ein neuer Freeze verwirft alle fertigen Testläufe. Die Änderung beiseitelegen (`git reset --soft …`, `git stash -u`; Abschnitt 8, Punkt 4), bis `git status --short` leer ist, dann `rig/night.sh` neu starten |
+| `rig/night.sh` hält mit `Server nicht bereit` oder `Bereitschaftsprüfung nach dem Neustart gescheitert` an (Exit-Code 4) | eine Zeile `[FAIL]`, oder, da die Schleife streng prüft, `[WARN]` (Ruling 48) | die Zeile in `~/liniennetz-rig/logs/run-*.log` lesen; nach einem Neustart fehlt etwa `deterministic mode ON` oder der exakte LM-Kopf: Engine neu laden und prüfen (Abschnitt 2). Nur eine in Abschnitt 2 bewusst hingenommene Warnung: `STRICT=0 rig/night.sh …` |
+| `rig/night.sh` hält mit `mehr als 3 Ausfälle ohne fertigen Lauf dazwischen` an (Exit-Code 3) | die Engine fällt immer wieder aus, ohne dass ein Lauf fertig wird, etwa an derselben Aufgabe | Engine-Log lesen, Ursache beheben, dann `rig/night.sh` mit denselben Optionen neu starten |
+| `run` verweigert nach dem Freeze mit `Uncommittete Änderungen …` oder `… seit dem eingefrorenen Commit … geändert. Nach dem Freeze ändert sich im Repo nichts mehr …` | Im Repo hat sich seit dem Freeze etwas geändert, etwa ein neues oder committetes `docs/g0-memo.md` | Nicht neu einfrieren und nicht committen: Ein neuer Freeze startet alle Läufe auf Test und den Reserven von vorn. Die Änderung beiseitelegen (`git reset --soft …`, `git stash -u`; Abschnitt 8, Punkt 4), bis `git status --short` leer ist, dann `rig/night.sh` neu starten |
+| `run` verweigert mit `Die Vorregistrierung data/phase0/preregistration.md ist nicht committet` | Nach `freeze` fehlt nur ihr Commit (Abschnitt 8, Punkt 3), etwa nach `freeze --force` wegen eines Fehlers im Harness | Nicht beiseitelegen, das nähme den Freeze zurück, sondern committen: `git add data/phase0/preregistration.md && git commit -m "Vorregistrierung Phase 0"`; nach einem neuen Freeze danach die alten Protokolle beiseitelegen, wie `run` sagt (Abschnitt 9) |
 | `run` endet mit Exit-Code 1 | Verweigerung: fehlende Eingaben, Abweichung vom Freeze, alte Protokolle | Meldung lesen; sie nennt den nächsten Schritt (bei einer Änderung im Repo nach dem Freeze gilt die Zeile darüber) |
 | `maps --kind K1` verweigert mit `Karten K1 verweigert: …` | aider fehlt, hat einen anderen Interpreter-Start oder eine andere Version als 0.86.2 (Ruling 43) | Abschnitt 1, Punkt 3, dann `maps --kind K1` neu starten |
-| `K1-Quelle` zeigt PageRank | aider scheitert an einzelnen Aufgaben, etwa am Checkout | Feld `error` in `data/phase0/maps/K1/build.jsonl` |
+| `K1-Quelle` zeigt PageRank | aider scheitert an einzelnen Aufgaben, etwa am Checkout | `uv run python -m liniennetz.rig.checks k1-sources` nennt den Grund (Feld `error` in `data/phase0/maps/K1/build.jsonl`) |
 | `run` verweigert mit `Die Karten … weichen vom Freeze ab` oder `… keinen SHA-256 der Karten …` | Karten nach dem Freeze neu gebaut (Ruling 40) | die eingefrorenen Karten zurückholen; sonst neu einfrieren, dann starten alle Testläufe von vorn |
 
 ## 13. Ausweichweg llama.cpp
@@ -689,7 +697,14 @@ wiederholt abstürzt.
    ```bash
    while true; do QWEN4_SAMPLING=default ./start.sh qwen4; sleep 5; done
    ```
-2. Bereitschaft: `uv run python -m liniennetz.rig.ready`. Ohne `--env` gibt es nur die allgemeinen Prüfungen.
+2. Bereitschaft: `uv run python -m liniennetz.rig.ready`. Ohne `--env` gibt es nur die allgemeinen Prüfungen; bei
+   llama-server ist das nur `/health`. Den Kontext je Slot (Plan Step 1: 64k je Slot) daher von Hand prüfen:
+   ```bash
+   curl -s http://127.0.0.1:8080/props | python3 -m json.tool | grep -E '"(n_ctx|total_slots)"'
+   ```
+   Erwartet: `"n_ctx": 65536` oder mehr (aus `default_generation_settings`) und `"total_slots": 1`. Sonst nicht
+   messen, sondern llama-server mit einem Slot und mindestens 65.536 Tokens Kontext je Slot starten (`-c` geteilt
+   durch `--parallel`).
 3. Der Tokenzähler nutzt automatisch `/tokenize`.
 4. Kanarienvogel neu anlegen, mit eigener Datei:
    `uv run python -m liniennetz.rig.ready --canary ~/liniennetz-rig/canary-llama.json --write-canary`.

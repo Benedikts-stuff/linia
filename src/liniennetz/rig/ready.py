@@ -9,13 +9,15 @@
    a request or on POST /load, and each start first writes "engine started:" to the engine log, so the expected
    start lines count from the last start and the forbidden lines from the offset.
 4. Optionally a canary: a fixed request with the client of the runs (pipeline.make_client), whose answer must equal
-   the reference from the pilot (--write-canary writes it).
+   the reference from the pilot (--write-canary writes it). A request that fails is a failed check: an outage during
+   it (ServerDown) exits with 2, an error answer such as HTTP 400 or 500 with 1.
 
 With --record DIR, the answers of /health and /props, the engine block of /metrics and the engine's last start line
 go to DIR, as an attachment for freeze --attach.
 
-Exit code: 0 ready, 1 a check failed (with --strict also a warning), 2 server unreachable or engine not loaded. The
-expected lines come from the Strata source (commit a72b5ff); the runbook lists the evidence.
+Exit code: 0 ready, 1 a check failed (with --strict also a warning), 2 server unreachable or engine not loaded; argparse
+also exits with 2 for a wrong call, an --env file that cannot be read included. The expected lines come from the
+Strata source (commit a72b5ff); the runbook lists the evidence.
 """
 
 from __future__ import annotations
@@ -31,6 +33,8 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+from liniennetz.config import REASONING_EFFORTS
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 
@@ -193,7 +197,7 @@ def check_engine_log(text: str | None) -> list[Check]:
 
 def check_vram_line(text: str) -> Check:
     """The ready line about free VRAM: present, neither a WARNING nor a LOW variant, at least VRAM_MIN_MIB."""
-    lines =[line.strip() for line in text.splitlines() if VRAM_LINE.search(line)]
+    lines = [line.strip() for line in text.splitlines() if VRAM_LINE.search(line)]
     if not lines:
         return Check("engine-log: freies VRAM", WARN, "Zeile 'MiB of VRAM free with everything loaded' fehlt")
     last = lines[-1]
@@ -295,11 +299,20 @@ def run_checks(server: str, *, engine_log: Path | None = None, engine_offset: in
     if record is not None:
         write_record(record, health, props, metrics, argv_line)
     if canary is not None:
-        checks.append(check_canary(canary_record(client_factory(server, reasoning_effort)), canary, write_canary))
+        from liniennetz.harness.llm import ServerDown  # slow import, only for the canary
+
+        try:
+            answer = canary_record(client_factory(server, reasoning_effort))
+        except ServerDown as error:  # the engine died or restarts: unreachable, as for /health
+            return 2, [*checks, Check("kanarienvogel", FAIL, f"Serverausfall während der Anfrage: {error}")]
+        except Exception as error:  # e.g. an HTTP 400 or 500 (openai.APIStatusError): a failed check, no traceback
+            checks.append(Check("kanarienvogel", FAIL, f"Anfrage gescheitert: {type(error).__name__}: {error}"))
+        else:
+            checks.append(check_canary(answer, canary, write_canary))
     return (1 if any(c.level == FAIL for c in checks) else 0), checks
 
 
-def main(argv: list[str] | None = None) -> int:
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m liniennetz.rig.ready",
                                      description="Bereitschaftsprüfung des Qwen4-Servers vor Liniennetz-Läufen")
     parser.add_argument("--server", help="URL des Servers (Standard: http://127.0.0.1:<PORT aus --env> oder :8080)")
@@ -313,11 +326,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--record", type=Path, help="Verzeichnis für /health, /props, /metrics und die Startzeile")
     parser.add_argument("--canary", type=Path, help="Referenzdatei des Kanarienvogels")
     parser.add_argument("--write-canary", action="store_true", help="Referenz neu schreiben statt vergleichen")
-    parser.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh", "none"), default="off")
+    parser.add_argument("--reasoning-effort", choices=REASONING_EFFORTS, default="off")
     parser.add_argument("--strict", action="store_true", help="Warnungen zählen als Fehler")
-    args = parser.parse_args(argv)
+    return parser
 
-    env = read_env_file(args.env) if args.env else {}
+
+def main(argv: list[str] | None = None) -> int:
+    parser = _parser()
+    args = parser.parse_args(argv)
+    try:
+        env = read_env_file(args.env) if args.env else {}
+    except OSError as error:
+        parser.error(f"--env {args.env} nicht lesbar ({error.strerror}); rig/start-strata.sh schreibt sie bei "
+                     f"jedem Start")
     server = (args.server or f"http://127.0.0.1:{env.get('PORT', '8080')}").rstrip("/")
 
     def path_of(value: Path | None, key: str) -> Path | None:

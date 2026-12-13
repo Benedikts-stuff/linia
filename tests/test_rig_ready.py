@@ -4,8 +4,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from liniennetz import cli
+from liniennetz.config import REASONING_EFFORTS
 from liniennetz.devtools import mock_server
 from liniennetz.rig import ready
+from tests.test_pipeline import Server
 
 ENGINE_LINES = """\
 [strata] 2026-12-14 01:00:00 engine started: build/strata --serve --pack /p --suffix-draft 0
@@ -115,6 +118,42 @@ def test_canary_reference_is_written_then_matched_then_mismatched(strata, tmp_pa
     other = lambda server, effort: FixedClient("Python sucht zuerst die Funktion.")  # noqa: E731
     code, checks = ready.run_checks(url(strata), timeout=0, canary=ref, client_factory=other, **logs(tmp_path))
     assert code == 1 and "weicht ab ab Zeichen 21" in checks[-1].detail
+
+
+@pytest.mark.parametrize("status, code, detail", [
+    (503, 2, "Server nicht bereit (HTTP 503)"),  # the client's ServerDown, as for an unreachable server
+    (400, 1, "BadRequestError"),
+    (500, 1, "InternalServerError"),
+])
+def test_a_canary_request_that_fails_is_a_failed_check(strata, tmp_path, status, code, detail):
+    # No traceback: the canary request goes through the client of the runs to a server that answers with an error.
+    failing = Server()
+    failing._post = lambda path, body: (status, {"error": {"message": "kaputt", "type": "server_error"}})
+    ref = tmp_path / "canary.json"
+    try:
+        got, checks = ready.run_checks(url(strata), timeout=0, canary=ref, write_canary=True,
+                                       client_factory=lambda server, effort: ready.make_client(failing.url, effort),
+                                       **logs(tmp_path))
+    finally:
+        failing.close()
+    assert got == code and failed(checks) == ["kanarienvogel"] and detail in checks[-1].detail
+    assert not ref.exists()
+
+
+def test_main_names_a_missing_env_file_without_a_traceback(tmp_path, capsys):
+    with pytest.raises(SystemExit) as exc:
+        ready.main(["--env", str(tmp_path / "current-start.env"), "--timeout", "0"])
+    err = capsys.readouterr().err
+    assert exc.value.code == 2 and "--env" in err and "current-start.env" in err and "Traceback" not in err
+
+
+def test_ready_offers_the_reasoning_efforts_of_the_cli():
+    # One list for both: an effort the CLI offers must reach the canary too.
+    def efforts(parser):
+        [action] = [a for a in parser._actions if "--reasoning-effort" in a.option_strings]
+        return tuple(action.choices)
+
+    assert efforts(ready._parser()) == efforts(cli._parser()) == REASONING_EFFORTS
 
 
 def test_the_canary_goes_through_the_client_of_the_runs(strata, tmp_path):

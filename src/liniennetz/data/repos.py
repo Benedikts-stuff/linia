@@ -32,7 +32,7 @@ def checkout(repo_url: str, commit: str, cache_dir: Path) -> Path:
     Raises CommitNotFound if the commit is not in the repo, and RuntimeError if git fails otherwise, e.g. for a
     commit missing from the mirror while the remote is out of reach.
     """
-    tree = cache_dir / "trees" / f"{_slug(repo_url)}@{commit[:12]}"
+    tree = tree_path(repo_url, commit, cache_dir)
     marker = tree / _MARKER
     if marker.exists():
         return tree
@@ -46,6 +46,11 @@ def checkout(repo_url: str, commit: str, cache_dir: Path) -> Path:
         _git("-C", tree, "checkout", "--detach", commit)
         marker.touch()
     return tree
+
+
+def tree_path(repo_url: str, commit: str, cache_dir: Path) -> Path:
+    """Where checkout puts the work tree of repo_url at commit, whether it is there yet or not."""
+    return cache_dir / "trees" / f"{_slug(repo_url)}@{commit[:12]}"
 
 
 def show_file(repo_url: str, commit: str, path: str, cache_dir: Path) -> str | None:

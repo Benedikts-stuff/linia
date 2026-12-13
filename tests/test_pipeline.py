@@ -624,7 +624,7 @@ def test_check_edges_keeps_the_name_graph_only_if_every_repo_keeps_it(kept, verd
 
 def test_jedi_cache_goes_below_the_cache_dir(tmp_path):
     # Ruling 35: a Jedi rebuild leaves tens of GB of parso pickles; they belong below --cache, not in the user's cache.
-    cli._use_jedi_cache(tmp_path / "cache")
+    cli.use_jedi_cache(tmp_path / "cache")
     assert jedi.settings.cache_directory == str((tmp_path / "cache" / "jedi").resolve())
 
 def record_jedi_cache(path):
@@ -828,6 +828,10 @@ def test_run_on_test_refuses_the_logs_of_an_earlier_freeze(frozen, capsys):
     runs.rename(runs.with_name("test-alt"))  # as the message says: all runs start over
     assert main(argv) == 0 and frozen["stub"].chats == 2
 
+AFTER_FREEZE = ("Nach dem Freeze ändert sich im Repo nichts mehr: die Änderung zurücknehmen oder beiseitelegen "
+                "(Runbook Abschnitt 8, Punkt 4), dann neu starten. Neu eingefroren wird nur nach einem Fehler im "
+                "Harness, und ein neuer Freeze startet alle Läufe auf Test und den Reserven von vorn.")
+
 @pytest.mark.parametrize("committed", [False, True])
 def test_a_repo_change_after_the_freeze_is_undone_and_the_finished_runs_stay(frozen, capsys, committed):
     # Runbook sections 8 and 12: after the freeze nothing in the repo may change, docs/ included. run refuses such a
@@ -846,13 +850,45 @@ def test_a_repo_change_after_the_freeze_is_undone_and_the_finished_runs_stay(fro
         commit_all(repo, "Memo")
     capsys.readouterr()
     assert main(argv) == 1
-    assert ("seit dem eingefrorenen Commit" if committed else "Uncommittete Änderungen") in capsys.readouterr().err
+    err = capsys.readouterr().err.strip()
+    cause = (f"Dateien außerhalb von work haben sich seit dem eingefrorenen Commit {frozen['commit'][:12]} geändert."
+             if committed else "Uncommittete Änderungen (1, etwa ?? docs/g0-memo.md).")
+    # The refusal names the way back: "erst committen" or "neu einfrieren" would throw the finished runs away.
+    assert err == f"Start verweigert: {cause} {AFTER_FREEZE}"
     git(repo, "reset", "-q", "--soft", git(repo, "log", "-n", "1", "--format=%H", "--", str(wd.preregistration_file)))
     git(repo, *identity, "stash", "push", "-q", "-u")
     assert git(repo, "status", "--short") == "" and not memo.exists()
     assert main(argv) == 0 and frozen["stub"].chats == 1  # the finished run counts, nothing runs again
     git(repo, "stash", "pop", "-q")  # after section 10
     assert memo.read_text() == "Notiz"
+
+@pytest.mark.parametrize("refreeze", [False, True])
+def test_a_preregistration_left_uncommitted_after_the_freeze_is_committed_not_set_aside(tmp_path, monkeypatch, server,
+                                                                                       capsys, refreeze):
+    # M-1: only the commit after freeze is missing (runbook section 8, item 3). Setting the preregistration aside
+    # would undo the freeze, after a harness fix even silently, so run names the commit that freeze asks for.
+    setup = freezable(tmp_path, monkeypatch, server)
+    repo = setup["repo"]
+    (repo / ".gitignore").write_text("work/*\n!work/preregistration.md\ncache/\n")  # as the repo ignores data/phase0
+    commit_all(repo, "Arbeitsverzeichnis wie im Repo")
+    argv = ["--work", "work", "--server", setup["stub"].url, "run", "--split", "test", "--condition", "K0"]
+    assert main(setup["args"]) == 0
+    if refreeze:  # runbook section 9: a harness fix, committed, then frozen anew
+        commit_all(repo, "Vorregistrierung Phase 0")
+        assert main(argv) == 0 and setup["stub"].chats == 1
+        (repo / "code.py").write_text("x = 2\n")
+        commit_all(repo, "Harness-Fix")
+        assert main([*setup["args"], "--force"]) == 0
+    capsys.readouterr()
+    assert main(argv) == 1
+    assert capsys.readouterr().err.strip() == (
+        "Start verweigert: Die Vorregistrierung work/preregistration.md ist nicht committet. Wie `liniennetz freeze` "
+        "sagt: `git add work/preregistration.md && git commit -m \"Vorregistrierung Phase 0\"`, dann neu starten.")
+    commit_all(repo, "Vorregistrierung Phase 0")
+    if refreeze:  # the test runs under the old freeze start over, as after every new freeze
+        assert main(argv) == 1 and "gehören nicht zur aktuellen Vorregistrierung" in capsys.readouterr().err
+        setup["wd"].runs("test").rename(setup["wd"].runs("test").with_name("test-alt"))
+    assert main(argv) == 0 and setup["stub"].chats == 1 + refreeze
 
 def stamp(wd, *splits):
     """Marks the logs of splits as made under the current preregistration, as run does."""

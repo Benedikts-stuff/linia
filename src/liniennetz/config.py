@@ -29,3 +29,4 @@ SEED = 0
 SWE_GYM_DATASET = "SWE-Gym/SWE-Gym"
 SWE_GYM_REVISION = "bb94ed9e39bbeb96a7fcbfb533b80f25a7fd59cb"  # Hub commit of the dataset (Ruling 26)
 CONDITIONS = ("K0", "K1", "K3", "K4", "K4s")
+REASONING_EFFORTS = ("off", "low", "high", "xhigh", "none")  # --reasoning-effort (CLI, rig.ready); none: send no effort

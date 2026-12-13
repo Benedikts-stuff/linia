@@ -27,8 +27,8 @@ from urllib.parse import urlsplit
 
 import jedi
 
-from liniennetz.config import (AIDER_VERSION, CONDITIONS, K0_SUBSAMPLE, K4S_SUBSAMPLE, MAX_FIX_FUNCTIONS, SEED,
-                               SPLIT_SIZES, SWE_GYM_REVISION)
+from liniennetz.config import (AIDER_VERSION, CONDITIONS, K0_SUBSAMPLE, K4S_SUBSAMPLE, MAX_FIX_FUNCTIONS,
+                               REASONING_EFFORTS, SEED, SPLIT_SIZES, SWE_GYM_REVISION)
 from liniennetz.data.repos import CommitNotFound, checkout, commit_time, github_url
 from liniennetz.data.select import Selection, select_tasks, subsample, write_selection
 from liniennetz.data.tasks import Task, load_swe_gym, load_tasks_jsonl, save_tasks_jsonl
@@ -58,6 +58,10 @@ _EDGE_SAMPLE = 100
 _MIN_JEDI_PRECISION = 0.80  # runbook Step 4 and Ruling 25
 _MIN_RESOLVED_EDGES = 30  # fewer cannot keep the name graph by the precision among resolved edges (Ruling 41)
 _PROBE_MIN_VALID = 19
+# The way back after a change in the repo since the freeze: a commit or a new freeze would start the runs over.
+_AFTER_FREEZE = ("Nach dem Freeze ändert sich im Repo nichts mehr: die Änderung zurücknehmen oder beiseitelegen "
+                 "(Runbook Abschnitt 8, Punkt 4), dann neu starten. Neu eingefroren wird nur nach einem Fehler im "
+                 "Harness, und ein neuer Freeze startet alle Läufe auf Test und den Reserven von vorn.")
 _ISSUE_LINES, _PATCH_LINES = 15, 60
 # Common options may come before or after the command; parse_args leaves out those not given (SUPPRESS).
 _DEFAULTS = {"work": Path("data/phase0"), "cache": Path("cache"), "server": "http://localhost:8080",
@@ -74,7 +78,7 @@ def main(argv: list[str] | None = None) -> int:
         if not hasattr(args, key):
             setattr(args, key, value)
     args.server = args.server.rstrip("/")
-    _use_jedi_cache(args.cache)
+    use_jedi_cache(args.cache)
     try:
         return args.handler(args)
     except ServerDown as error:
@@ -322,7 +326,7 @@ def cmd_freeze(args: argparse.Namespace) -> int:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(preregistration_text(meta), encoding="utf-8")
     print(f"Vorregistrierung geschrieben: {path}")
-    print(f'Jetzt committen: git add {path} && git commit -m "Vorregistrierung Phase 0"')
+    print(f"Jetzt committen: {_commit_preregistration(path)}")
     return 0
 
 
@@ -434,7 +438,7 @@ def _parser() -> argparse.ArgumentParser:
     common.add_argument("--server", help="Inferenzserver ohne /v1 (Standard: http://localhost:8080)")
     common.add_argument("--tool-protocol", choices=("native", "text"),
                         help="Werkzeugformat; text hüllt den Client in TextToolAdapter (Standard: native)")
-    common.add_argument("--reasoning-effort", choices=("off", "low", "high", "xhigh", "none"),
+    common.add_argument("--reasoning-effort", choices=REASONING_EFFORTS,
                         help="Denkaufwand je Anfrage; none sendet keinen (Standard: off)")
     common.add_argument("--jobs", type=int,
                         help="Prozesse für graphs, labels und maps K1/K4/K4s (Standard: min(8, CPU-Kerne))")
@@ -544,8 +548,9 @@ def _guard(args: argparse.Namespace, wd: Workdir, split: str) -> dict[str, str]:
     """Entries of the preregistration; Refused if it is missing or anything differs from the freeze.
 
     Checked: the split file's SHA-256, options given against their frozen values, uncommitted changes, and files
-    changed since the frozen commit outside the work directory. The maps are checked once the inputs are there
-    (_require_frozen_maps), the token counter once the server is up.
+    changed since the frozen commit outside the work directory; a change in the repo is refused with the way back,
+    not with a commit or a new freeze, which would start the finished runs over (_require_untouched). The maps are
+    checked once the inputs are there (_require_frozen_maps), the token counter once the server is up.
     """
     if not wd.preregistration_file.exists():
         raise Refused(f"Keine Vorregistrierung ({wd.preregistration_file}): {split} läuft erst nach "
@@ -560,7 +565,7 @@ def _guard(args: argparse.Namespace, wd: Workdir, split: str) -> dict[str, str]:
                      for key, value in given.items() if value is not None and value != _frozen(frozen, key)]:
         raise Refused(f"Start verweigert: {'; '.join(conflicts)}.")
     top = _git_top()
-    _require_clean(top)
+    _require_untouched(top, wd.preregistration_file)
     _require_unchanged(top, _frozen(frozen, "git_commit"), wd.root)
     return frozen
 
@@ -702,20 +707,52 @@ def _git(top: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def _require_clean(top: Path, ignore: Path | None = None) -> None:
     """Refused if git status shows any change, untracked files included; ignore is left out (e.g. the file to write)."""
+    if changes := _uncommitted(top, ignore):
+        raise Refused(f"Uncommittete Änderungen ({len(changes)}, etwa {changes[0].strip()}): erst committen.")
+
+
+def _require_untouched(top: Path, preregistration: Path) -> None:
+    """After the freeze: Refused if git status shows any change, untracked files included (runbook Step 8.4).
+
+    The message names the way back instead of a commit (_AFTER_FREEZE). Only a preregistration that freeze wrote and
+    that is not committed yet is to be committed, as freeze says: set aside, it would take the freeze back, after a
+    harness fix even unnoticed, since the runs would go on under the old freeze.
+    """
+    if not (changes := _uncommitted(top)):
+        return
+    if {change[3:] for change in changes} == {_inside(preregistration, top)}:
+        raise Refused(f"Start verweigert: Die Vorregistrierung {preregistration} ist nicht committet. Wie `liniennetz "
+                      f"freeze` sagt: `{_commit_preregistration(preregistration)}`, dann neu starten.")
+    raise Refused(f"Start verweigert: Uncommittete Änderungen ({len(changes)}, etwa {changes[0].strip()}). "
+                  f"{_AFTER_FREEZE}")
+
+
+def _uncommitted(top: Path, ignore: Path | None = None) -> list[str]:
+    """Changes that git status shows, as "XY path" (porcelain), each untracked file on its own; ignore is left out."""
     inside = None if ignore is None else _inside(ignore, top)
     spec = ["--", ".", f":(exclude){inside}"] if inside else []
-    if lines := _git(top, "status", "--porcelain", *spec).stdout.splitlines():
-        raise Refused(f"Uncommittete Änderungen ({len(lines)}, etwa {lines[0].strip()}): erst committen.")
+    fields = iter(_git(top, "status", "--porcelain", "-z", "--untracked-files=all", *spec).stdout.split("\0"))
+    changes = []
+    for field in fields:
+        if field:
+            changes.append(field)
+            if {"R", "C"} & set(field[:2]):
+                next(fields, None)  # -z puts the old path of a rename or copy in a field of its own
+    return changes
+
+
+def _commit_preregistration(path: Path) -> str:
+    return f'git add {path} && git commit -m "Vorregistrierung Phase 0"'
 
 
 def _require_unchanged(top: Path, commit: str, work: Path) -> None:
-    """Refused if files outside work differ between commit and HEAD."""
+    """Refused if files outside work differ between commit and HEAD; the message names the way back (_AFTER_FREEZE)."""
     inside = _inside(work, top)
     spec = [".", f":(exclude){inside}"] if inside else ["."]
     diff = _git(top, "diff", "--quiet", commit, "HEAD", "--", *spec)
     if diff.returncode == 1:
         raise Refused(f"Start verweigert: Dateien außerhalb von {inside or work} haben sich seit dem eingefrorenen "
-                      f"Commit {commit[:12]} geändert; neu einfrieren.")
+                      f"Commit {commit[:12]} geändert. {_AFTER_FREEZE}")
     if diff.returncode != 0:
         raise Refused(f"git diff {commit[:12]} HEAD fehlgeschlagen: {diff.stderr.strip()}")
 
@@ -843,7 +880,7 @@ def _overall_edge_verdict(kept: dict[str, bool]) -> str:
             f"{', '.join(dropped)}). Weiter nach {'dem Urteil' if len(dropped) == 1 else 'den Urteilen'} oben.")
 
 
-def _use_jedi_cache(cache: Path) -> None:
+def use_jedi_cache(cache: Path) -> None:
     """Jedi's parso pickles go to <cache>/jedi instead of the user's cache, for the rest of this process."""
     jedi.settings.cache_directory = str((cache / "jedi").resolve())
 
@@ -919,14 +956,14 @@ def _commit_times(tasks: list[Task], cache: Path) -> dict[str, int]:
 def _each(fn: Callable[..., Any], calls: list[tuple], jobs: int, label: str, cache: Path) -> None:
     """fn(*args) for each args of calls, in a pool of jobs processes if jobs > 1; progress goes to stderr.
 
-    The pool's processes start afresh, so they too point Jedi's cache below cache (_use_jedi_cache).
+    The pool's processes start afresh, so they too point Jedi's cache below cache (use_jedi_cache).
     """
     if jobs <= 1 or len(calls) <= 1:
         for done, call in enumerate(calls, start=1):
             fn(*call)
             _progress(label, done, len(calls))
         return
-    pool = ProcessPoolExecutor(max_workers=jobs, initializer=_use_jedi_cache, initargs=(cache,))
+    pool = ProcessPoolExecutor(max_workers=jobs, initializer=use_jedi_cache, initargs=(cache,))
     try:
         futures = [pool.submit(fn, *call) for call in calls]
         for done, future in enumerate(as_completed(futures), start=1):
