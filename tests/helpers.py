@@ -24,3 +24,14 @@ def make_box(with_map: bool = True):
     g = build_graph(FIX)
     m = build_map("K4", SCORES, g, words, budget=10_000) if with_map else None
     return Toolbox(FIX, g, m, PositionTracker(g, m) if m else None)
+
+def reply_tool(name, args, p=100, c=10):
+    import json
+    from liniennetz.harness.llm import LLMReply, ToolCall
+    return LLMReply(None, (ToolCall("c1", name, json.dumps(args)),), p, c)
+
+def _task():
+    from liniennetz.data.tasks import Task
+    return Task("t1", "o/shop", "c", (FIXDIR / "issues" / "discount.md").read_text(), "")
+
+TASK = _task()

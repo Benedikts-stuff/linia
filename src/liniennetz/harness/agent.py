@@ -1,0 +1,161 @@
+"""Agent loop of the navigator: system prompt, steps, context budget and the result of a run."""
+
+from __future__ import annotations
+
+import hashlib
+import time
+from dataclasses import asdict, dataclass, fields
+from pathlib import Path
+from typing import Any
+
+from liniennetz.config import LLM_ERROR_LIMIT, MAX_CONTEXT_TOKENS, MAX_STEPS
+from liniennetz.data.tasks import Task
+from liniennetz.harness.llm import LLMClient, LLMReply, ServerDown
+from liniennetz.harness.log import RunLogger
+from liniennetz.harness.tools import Toolbox
+from liniennetz.tokens import TokenCounter
+
+_PROMPT_FILE = Path(__file__).parent / "prompts" / "system.md"
+_MAP_SEPARATOR = "\n---KARTE---\n"  # a line of its own between the general part and the map part
+_MAP_PLACEHOLDER = "{karte}"
+_MAPLESS_CONDITION = "K0"
+_HINT = "Bitte nutze ein Werkzeug oder `antworte`."
+
+
+@dataclass(frozen=True)
+class RunConfig:
+    """Condition and limits of one run."""
+
+    condition: str
+    max_steps: int = MAX_STEPS
+    max_context: int = MAX_CONTEXT_TOKENS
+
+
+@dataclass(frozen=True)
+class RunResult:
+    """Outcome of one run.
+
+    status is ok (antworte succeeded), no_answer (step limit), budget (context full) or error (LLM_ERROR_LIMIT
+    failed calls in a row). answer holds the functions of antworte as given, empty unless ok. Tokens are summed
+    over all calls, map_calls counts the successful station calls.
+    """
+
+    instance_id: str
+    condition: str
+    answer: tuple[str, ...]
+    status: str
+    steps: int
+    prompt_tokens: int
+    completion_tokens: int
+    map_calls: int
+    seconds: float
+
+    def to_json(self) -> dict[str, Any]:
+        return {**asdict(self), "answer": list(self.answer)}
+
+    @classmethod
+    def from_json(cls, data: dict[str, Any]) -> RunResult:
+        """Reads the keys of to_json; others, such as the kind of a result event, are ignored."""
+        values = {f.name: data[f.name] for f in fields(cls)}
+        return cls(**{**values, "answer": tuple(values["answer"])})
+
+
+def system_prompt(condition: str, map_text: str | None) -> str:
+    """The template's general part; with map_text, a blank line and its map part with map_text for {karte}.
+
+    K0 is the only condition without a map, so a map_text that does not fit the condition raises ValueError.
+    """
+    if (map_text is None) != (condition == _MAPLESS_CONDITION):
+        raise ValueError(f"Bedingung {condition} passt nicht zum Kartentext: nur {_MAPLESS_CONDITION} "
+                         f"läuft ohne Karte, jede andere Bedingung mit.")
+    general, _, map_part = _PROMPT_FILE.read_text(encoding="utf-8").partition(_MAP_SEPARATOR)
+    if map_text is None:
+        return general.strip()
+    return f"{general.strip()}\n\n{map_part.strip().replace(_MAP_PLACEHOLDER, map_text)}"
+
+
+def prompt_hash() -> str:
+    """SHA-256 of the template file."""
+    return hashlib.sha256(_PROMPT_FILE.read_bytes()).hexdigest()
+
+
+def run_task(task: Task, box: Toolbox, map_text: str | None, llm: LLMClient, logger: RunLogger, cfg: RunConfig,
+             count: TokenCounter) -> RunResult:
+    """Lets the model look for the functions to change for task, with the tools of box, until a limit or antworte.
+
+    box serves this run only: its answer and map calls become the result. A step is one successful call of llm.
+    Before it, the next prompt is estimated as prompt_tokens + completion_tokens of the last call, which hold the
+    reply, plus count of the texts appended after the reply; above cfg.max_context the run ends with budget. A
+    failed call is no step, and LLM_ERROR_LIMIT of them in a row end the run with error; ServerDown passes
+    through at once, so the log has no result. A reply without a tool call gets a hint; the tool calls of a reply
+    run in order up to the first final one. The log gets start, call, llm_error and tool events, then result.
+    """
+    started = time.perf_counter()
+    system = system_prompt(cfg.condition, map_text)
+    logger.event("start", instance_id=task.instance_id, condition=cfg.condition, prompt_sha256=prompt_hash())
+    messages: list[dict[str, Any]] = [{"role": "system", "content": system},
+                                      {"role": "user", "content": task.problem_statement}]
+    tools = box.schemas()
+    last_call, pending = 0, [system, task.problem_statement]  # pending: texts not in the token counts of a call
+    steps = errors = prompt_tokens = completion_tokens = 0
+    status = "no_answer"
+    while steps < cfg.max_steps:
+        if last_call + sum(map(count, pending)) > cfg.max_context:
+            status = "budget"
+            break
+        try:
+            reply = llm.chat(messages, tools=tools)
+        except ServerDown:
+            raise
+        except Exception as error:  # e.g. an HTTP 400 or 500 of the server: no step, but it counts
+            errors += 1
+            logger.event("llm_error", error=f"{type(error).__name__}: {error}", in_a_row=errors)
+            if errors < LLM_ERROR_LIMIT:
+                continue
+            status = "error"
+            break
+        errors, steps = 0, steps + 1
+        prompt_tokens += reply.prompt_tokens
+        completion_tokens += reply.completion_tokens
+        logger.event("call", **_call_event(steps, reply))
+        added, final = _act(box, reply, steps, logger)
+        if final:
+            status = "ok"
+            break
+        messages += added
+        last_call, pending = reply.prompt_tokens + reply.completion_tokens, [m["content"] for m in added[1:]]
+    answer = tuple(box.final_answer or ())  # set only by the final antworte
+    result = RunResult(task.instance_id, cfg.condition, answer, status, steps, prompt_tokens, completion_tokens,
+                       box.map_calls, time.perf_counter() - started)
+    logger.event("result", **result.to_json())
+    return result
+
+
+def _act(box: Toolbox, reply: LLMReply, step: int, logger: RunLogger) -> tuple[list[dict[str, Any]], bool]:
+    """Messages after a reply, the reply first, and whether antworte ended the run.
+
+    Without tool calls the hint follows; else the result of each call in order, up to the first final one.
+    """
+    if not reply.tool_calls:
+        return [{"role": "assistant", "content": reply.content or ""}, {"role": "user", "content": _HINT}], False
+    calls = [{"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
+             for c in reply.tool_calls]
+    added: list[dict[str, Any]] = [{"role": "assistant", "content": reply.content, "tool_calls": calls}]
+    for call in reply.tool_calls:
+        text, final = box.call(call.name, call.arguments)
+        logger.event("tool", step=step, id=call.id, name=call.name, result=text, final=final)
+        added.append({"role": "tool", "tool_call_id": call.id, "content": text})
+        if final:
+            return added, True
+    return added, False
+
+
+def _call_event(step: int, reply: LLMReply) -> dict[str, Any]:
+    """Data of the call event: the reply as the client gave it, reasoning only if there is any."""
+    event = {"step": step, "content": reply.content,
+             "tool_calls": [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in reply.tool_calls],
+             "finish_reason": reply.finish_reason, "prompt_tokens": reply.prompt_tokens,
+             "completion_tokens": reply.completion_tokens, "meta": reply.meta}
+    if reply.reasoning is not None:
+        event["reasoning"] = reply.reasoning
+    return event
