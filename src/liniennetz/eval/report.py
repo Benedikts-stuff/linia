@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from liniennetz.config import CI_LEVEL, CONDITIONS
 from liniennetz.eval.gate import G0Result, hit_counts
 from liniennetz.eval.stats import mcnemar_exact
+from liniennetz.shared import markdown_table
 
 _COLUMNS = ("Bedingung", "n", "Acc@1", "Acc@5", "Acc@10", "Datei-Acc@5", "Tokens (Mittel)", "Schritte (Mittel)",
             "Sekunden (Mittel)", "Kartennutzung")
@@ -69,7 +70,7 @@ def build_report(records: dict[str, list[dict]], hard: dict[str, bool], g0: G0Re
 
 
 def _results(records: _Records, order: list[str]) -> str:
-    return _table(_COLUMNS, [_result_row(c, records[c]) for c in order])
+    return markdown_table(_COLUMNS, [_result_row(c, records[c]) for c in order])
 
 
 def _result_row(condition: str, runs: list[dict[str, Any]]) -> list[str]:
@@ -87,7 +88,7 @@ def _by_repo(records: _Records, order: list[str], repo_of: dict[str, str]) -> st
         for run in records[condition]:
             hits[repo_of[run["instance_id"]]][condition].append(run["acc5"])
     rows = [[repo, *(_share_and_count(hits[repo][c]) for c in order)] for repo in sorted(hits)]
-    return _table(["Repo", *order], rows)
+    return markdown_table(["Repo", *order], rows)
 
 
 def _g0_block(g0: G0Result | None, records: _Records, basis: G0Basis | None) -> str:
@@ -162,11 +163,6 @@ def _require(records: _Records, mapping: Mapping[str, Any], what: str) -> None:
 def _conditions(records: _Records) -> list[str]:
     """Conditions of records in the order of CONDITIONS, others after them in alphabetical order."""
     return [c for c in CONDITIONS if c in records] + sorted(c for c in records if c not in CONDITIONS)
-
-
-def _table(header: Sequence[str], rows: Iterable[Sequence[str]]) -> str:
-    align = ["---", *["---:"] * (len(header) - 1)]
-    return "\n".join("| " + " | ".join(cells) + " |" for cells in [header, align, *rows])
 
 
 def _share_and_count(flags: list[bool]) -> str:

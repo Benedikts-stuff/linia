@@ -8,10 +8,8 @@ from collections import defaultdict
 from dataclasses import dataclass, fields
 from pathlib import Path
 
-from liniennetz.config import MAX_FIX_FUNCTIONS, SEED, SPLIT_SIZES
+from liniennetz.config import MAX_FIX_FUNCTIONS, SEED, SPLIT_SIZES, SPLITS
 from liniennetz.data.tasks import Task, save_tasks_jsonl
-
-_SPLITS = ("dev", "test", "reserve_a", "reserve_b")  # drawn in this order, each from what is left
 
 
 @dataclass(frozen=True)
@@ -39,7 +37,7 @@ def select_tasks(tasks: list[Task], fixes: dict[str, set[str]], sizes: dict[str,
     """
     excluded = sorted((task for task in tasks if not eligible(fixes[task.instance_id])), key=_order)
     pool = _shuffled_by_repo([task for task in tasks if eligible(fixes[task.instance_id])], seed)
-    return Selection(**{name: _draw(pool, sizes[name]) for name in _SPLITS}, excluded=excluded)
+    return Selection(**{name: _draw(pool, sizes[name]) for name in SPLITS}, excluded=excluded)
 
 
 def subsample(tasks: list[Task], n: int, seed: int = SEED) -> list[Task]:

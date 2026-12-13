@@ -22,8 +22,8 @@ from liniennetz.maps.aider_map import AiderRanking, RankedTag
 from liniennetz.maps.model import build_map
 from liniennetz.pipeline import Workdir, build_k3_maps, run_condition, write_json
 from liniennetz.rig import checks
-from tests.helpers import FIX, reply_tool, words
-from tests.test_pipeline import ISSUE, K3Model, Server, closed_port_url, context, make_mirror, runnable
+from tests.helpers import (FIX, ISSUE, K3Model, Server, closed_port_url, context, make_mirror, reply_tool,
+                           runnable, words)
 
 
 def check(capsys, *argv):

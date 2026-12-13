@@ -14,9 +14,9 @@ from typing import Any, Protocol
 import openai
 from openai.types.chat import ChatCompletion
 
-from liniennetz.config import SEED
+from liniennetz.config import REASONING_EFFORTS, SEED
 
-_REASONING_EFFORTS = ("off", "low", "high", "xhigh", None)
+_REASONING_EFFORTS = tuple(None if name == "none" else name for name in REASONING_EFFORTS)  # none: send none
 _SERVER_DOWN_STATUS = frozenset({502, 503, 504})  # e.g. Strata while its engine is dead or restarts
 _META_FIELDS = ("timings", "strata_rejected_tool_calls", "strata_unread_tool_markup")  # top level of a reply
 _STRATA_COUNT_PATH = "/v1/messages/count_tokens"

@@ -24,7 +24,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from liniennetz.config import CI_LEVEL, G0_FULL, G0_HARD, G0_REDUCED, G0_STOP, MIN_SURVIVAL
+from liniennetz.config import CI_LEVEL, G0_FULL, G0_HARD, G0_REDUCED, G0_STOP, MAPLESS, MIN_SURVIVAL
 from liniennetz.data.repos import checkout, commit_time, github_url, show_file
 from liniennetz.data.tasks import Task, load_tasks_jsonl
 from liniennetz.eval.answer import canonical_list
@@ -48,7 +48,6 @@ from liniennetz.tokens import TokenCounter
 
 MAP_KINDS = ("K1", "K3", "K4", "K4s")
 PAST_MAP = "K4-Vergangenheit"  # K4 fed only by tasks with an earlier base commit (Offline-Vortest)
-_MAPLESS = "K0"
 _PROBE_REQUEST = "Suche nach dem Text compute_total mit dem Werkzeug suche."
 _PROBE_TOOL = "suche"
 _HTTP_TIMEOUT = 10.0  # seconds for /health and /props
@@ -155,7 +154,7 @@ def _started_with(log: Path, wanted: Mapping[str, Any], unknowable: Collection[s
 
 
 def _map_of(condition: str, context: TaskContext) -> StationMap | None:
-    return None if condition == _MAPLESS else context.maps[condition]
+    return None if condition == MAPLESS else context.maps[condition]
 
 
 class _Outages:
@@ -288,7 +287,7 @@ def map_sha256(m: StationMap | None, graph: CodeGraph) -> str | None:
 def run_map(wd: Workdir, condition: str, iid: str, graph: CodeGraph, log: Path) -> StationMap | None:
     """The map of condition that the run of log on task iid saw: the map file while its text on graph has the
     map_sha256 of the log's start event (Ruling 59); None for K0, without a map file and after the map changed."""
-    if condition == _MAPLESS or not (path := wd.map_file(condition, iid)).exists():
+    if condition == MAPLESS or not (path := wd.map_file(condition, iid)).exists():
         return None
     m = StationMap.from_json(read_json(path))
     return m if map_sha256(m, graph) == logged_start(log).get("map_sha256") else None

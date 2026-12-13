@@ -1,7 +1,7 @@
 [project]
 name = "liniennetz"
 version = "0.1.0"
-description = "Add your description here"
+description = "Messstand Liniennetz Phase 0: ob eine Codekarte einem lokalen LLM hilft, die Fix-Funktionen von SWE-Gym-Aufgaben zu finden"
 readme = "README.md"
 authors = [
     { name = "Benedikt", email = "91696285+Benedikts-stuff@users.noreply.github.com" }

@@ -1,6 +1,6 @@
 import pytest
 from liniennetz.graph.build import build_graph
-from tests.helpers import FIX
+from tests.helpers import FIX, failing_goto
 
 import jedi
 from liniennetz.config import AMBIGUOUS_MAX_CANDIDATES
@@ -455,15 +455,6 @@ def test_jedi_precision_needs_edges(tmp_path):
 
 # Ruling 62: an exception that Jedi raises at one call site leaves that site unresolved and is counted, so one bad
 # site no longer ends the build of a whole checkout (pandas: 2.7 % of the sites raise inside goto).
-
-def failing_goto(monkeypatch, fails):
-    """jedi.Script.goto raises at the call sites for which fails(path, line) is true, as Jedi does on pandas."""
-    goto = jedi.Script.goto
-    def flaky(self, line, column, **kwargs):
-        if fails(self.path.name, line):
-            raise AttributeError("lambda is not named.")
-        return goto(self, line, column, **kwargs)
-    monkeypatch.setattr(jedi.Script, "goto", flaky)
 
 def test_a_jedi_error_at_a_call_site_leaves_it_unresolved_and_is_counted(monkeypatch):
     failing_goto(monkeypatch, lambda name, line: name == "billing.py")  # render_pdf -> build_lines -> compute_total

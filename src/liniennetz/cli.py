@@ -27,10 +27,9 @@ from statistics import mean
 from typing import Any
 from urllib.parse import urlsplit
 
-import jedi
-
-from liniennetz.config import (AIDER_VERSION, CONDITIONS, ENGINE_ERROR_OUTAGES, K0_SUBSAMPLE, K4S_SUBSAMPLE,
-                               MAX_FIX_FUNCTIONS, REASONING_EFFORTS, SEED, SPLIT_SIZES, SWE_GYM_REVISION)
+from liniennetz.config import (AIDER_VERSION, CONDITIONS, ENGINE_ERROR_OUTAGES, FROZEN_SPLITS, K0_SUBSAMPLE,
+                               K4S_SUBSAMPLE, MAPLESS, MAPPED_SPLITS, MAX_FIX_FUNCTIONS, REASONING_EFFORTS, SEED,
+                               SPLIT_SIZES, SPLITS, SWE_GYM_REVISION)
 from liniennetz.data.repos import CommitNotFound, checkout, commit_time, github_url
 from liniennetz.data.select import Selection, select_tasks, subsample, write_selection
 from liniennetz.data.tasks import Task, load_swe_gym, load_tasks_jsonl, save_tasks_jsonl
@@ -48,12 +47,10 @@ from liniennetz.pipeline import (ENGINE_ERROR, MAP_KINDS, PAST_MAP, Meter, Workd
                                  named_sha256, preregistration_text, probe_tools, read_json, read_jsonl,
                                  read_preregistration, round_robin, run_condition, run_map, server_props, sha256_file,
                                  sha256_path, stale_logs, task_fixes, write_json, write_jsonl)
+from liniennetz.shared import (DEFAULT_CACHE, DEFAULT_SERVER, DEFAULT_WORK, Refused, markdown_table, percent,
+                               use_jedi_cache)
 
 SERVER_DOWN = "Serverausfall: Lauf abgebrochen; ein neuer Start setzt fort."  # marker line for rig/night.sh
-_SPLITS = ("dev", "test", "reserve_a", "reserve_b")
-_FROZEN_SPLITS = ("test", "reserve_a", "reserve_b")  # run only after the freeze
-_MAPPED_SPLITS = ("dev", "test", "reserve_a")
-_MAPLESS = "K0"
 _G0_CONDITIONS = ("K1", "K3", "K4")
 _SUBSAMPLES = {"K0": K0_SUBSAMPLE, "K4s": K4S_SUBSAMPLE}  # conditions that run on part of the test split
 _BLOCK = 10  # tasks per block of run, so that partial results stay paired
@@ -68,12 +65,8 @@ _AFTER_FREEZE = ("Nach dem Freeze ändert sich im Repo nichts mehr: die Änderun
                  "Harness, und ein neuer Freeze startet alle Läufe auf Test und den Reserven von vorn.")
 _ISSUE_LINES, _PATCH_LINES = 15, 60
 # Common options may come before or after the command; parse_args leaves out those not given (SUPPRESS).
-_DEFAULTS = {"work": Path("data/phase0"), "cache": Path("cache"), "server": "http://localhost:8080",
+_DEFAULTS = {"work": DEFAULT_WORK, "cache": DEFAULT_CACHE, "server": DEFAULT_SERVER,
              "tool_protocol": None, "reasoning_effort": None, "jobs": min(8, os.cpu_count() or 1)}
-
-
-class Refused(Exception):
-    """A step does not start or stops early; the message says why and what to do."""
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -102,7 +95,7 @@ def cmd_select(args: argparse.Namespace) -> int:
     sums = wd.root / "SHA256SUMS"
     if sums.exists() and not args.force:
         print(f"Aufteilung liegt schon vor ({sums}); --force teilt neu auf.")
-        _print_selection(Selection(**{name: wd.tasks(name) for name in (*_SPLITS, "excluded")}), wd.fixes())
+        _print_selection(Selection(**{name: wd.tasks(name) for name in (*SPLITS, "excluded")}), wd.fixes())
         return 0
     tasks = load_swe_gym()
     if args.repos:
@@ -127,7 +120,7 @@ def cmd_graphs(args: argparse.Namespace) -> int:
     of different resolvers (Ruling 65); without any graph, with the name resolver.
     """
     wd = Workdir(args.work)
-    tasks = _split_tasks(wd, _SPLITS)
+    tasks = _split_tasks(wd, SPLITS)
     built_with = _graph_resolvers(wd, tasks)
     resolver = args.resolver or _resolver_of(built_with)
     replaced = {iid for iid, used in built_with.items() if args.resolver and used != resolver}
@@ -141,7 +134,7 @@ def cmd_graphs(args: argparse.Namespace) -> int:
               f"auf, also `liniennetz labels --force` und `liniennetz maps --kind … --force` wiederholen.")
     stats = _graph_stats(wd, tasks)
     changed, parsed = sum(s["changed_py"] for s in stats), sum(s["parsed_py"] for s in stats)
-    print(f"Vom Patch geänderte Python-Dateien, die sich parsen lassen: {_percent(parsed, changed)} "
+    print(f"Vom Patch geänderte Python-Dateien, die sich parsen lassen: {percent(parsed, changed)} "
           f"({parsed} von {changed})")
     if stats:
         slowest = max(stats, key=lambda s: s["seconds"])
@@ -163,7 +156,7 @@ def cmd_labels(args: argparse.Namespace) -> int:
     forced build that stops goes on with a new start without --force.
     """
     wd = Workdir(args.work)
-    tasks = _split_tasks(wd, _SPLITS)
+    tasks = _split_tasks(wd, SPLITS)
     targets = tasks
     if args.sample:
         dev = wd.tasks("dev")
@@ -207,7 +200,7 @@ def cmd_maps(args: argparse.Namespace) -> int:
     without --force.
     """
     wd = Workdir(args.work)
-    tasks = _split_tasks(wd, _MAPPED_SPLITS)
+    tasks = _split_tasks(wd, MAPPED_SPLITS)
     _require(wd.graph_file, tasks, "Straßennetze", "liniennetz graphs")
     if args.kind in ("K4", "K4s"):
         _require(wd.labels_file, tasks, "Labels", "liniennetz labels")
@@ -241,7 +234,7 @@ def cmd_coverage(args: argparse.Namespace) -> int:
         print(f"Abdeckung liegt schon vor ({path}); --force rechnet neu.")
         _print_coverage(read_json(path)["summary"])
         return 0
-    tasks = _split_tasks(wd, _MAPPED_SPLITS)
+    tasks = _split_tasks(wd, MAPPED_SPLITS)
     _require(wd.labels_file, tasks, "Labels", "liniennetz labels")
     if args.force and path.exists():
         path.unlink()
@@ -361,14 +354,14 @@ def cmd_freeze(args: argparse.Namespace) -> int:
     for given in [*args.gguf, *args.attach, *([args.engine_config] if args.engine_config else [])]:
         if not given.exists():
             raise Refused(f"Nicht gefunden: {given}")
-    _require_paths([wd.tasks_file(split) for split in _FROZEN_SPLITS], "Aufgabenlisten", "liniennetz select")
+    _require_paths([wd.tasks_file(split) for split in FROZEN_SPLITS], "Aufgabenlisten", "liniennetz select")
     count = llama_token_counter(args.server)
     count(_COUNT_PROBE)
     props = server_props(args.server)
     print("SHA-256 der Modelldateien und Anhänge wird berechnet; bei großen Dateien dauert das Minuten.",
           file=sys.stderr, flush=True)
     meta = {"git_commit": _git(top, "rev-parse", "HEAD").stdout.strip(), "prompt_sha256": prompt_hash(),
-            **{f"{split}_sha256": sha256_file(wd.tasks_file(split)) for split in _FROZEN_SPLITS},
+            **{f"{split}_sha256": sha256_file(wd.tasks_file(split)) for split in FROZEN_SPLITS},
             "model_sha256": named_sha256(args.gguf), "server_version": str(props.get("build_info") or "unbekannt"),
             "server_cmd": args.server_cmd, "tool_protocol": _protocol(args), "reasoning_effort": _effort_name(args),
             "token_counter": f"server {count.endpoint}", "primary": args.primary, "workers": str(args.workers),
@@ -408,11 +401,11 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def _run(args: argparse.Namespace, wd: Workdir) -> int:
     tasks = _split_tasks(wd, (args.split,))
-    if args.force and args.split in _FROZEN_SPLITS:
+    if args.force and args.split in FROZEN_SPLITS:
         raise Refused(f"Start verweigert: --force gilt nur für dev; auf {args.split} wird kein fertiger Lauf "
                       f"wiederholt. Nach einem neuen Freeze starten alle Läufe von vorn: "
                       f"{_set_aside(wd.runs(args.split), 'alt')}")
-    frozen = _guard(args, wd, args.split) if args.split in _FROZEN_SPLITS else None
+    frozen = _guard(args, wd, args.split) if args.split in FROZEN_SPLITS else None
     settings = _settings(args, frozen)
     conditions = CONDITIONS if args.condition == "all" else (args.condition,)
     members = _members(args.split, tasks, conditions)
@@ -438,7 +431,7 @@ def _run(args: argparse.Namespace, wd: Workdir) -> int:
     statuses: dict[str, Counter[str]] = {condition: Counter() for condition in conditions}
 
     def map_kinds(task: Task) -> list[str]:
-        return [c for c in conditions if c != _MAPLESS and task.instance_id in members[c]]
+        return [c for c in conditions if c != MAPLESS and task.instance_id in members[c]]
 
     blocks = [ordered[i:i + _BLOCK] for i in range(0, len(ordered), _BLOCK)]
     for number, block in enumerate(blocks, start=1):
@@ -471,7 +464,7 @@ def cmd_report(args: argparse.Namespace) -> int:
     wd = Workdir(args.work)
     splits = [args.split, *(["reserve_a"] if args.with_reserve and args.split != "reserve_a" else [])]
     for split in splits:
-        if split in _FROZEN_SPLITS:
+        if split in FROZEN_SPLITS:
             _guard_report(wd, split)
     frozen = read_preregistration(wd.preregistration_file) if wd.preregistration_file.exists() else {}
     prompt = frozen.get("prompt_sha256") or prompt_hash()
@@ -497,9 +490,9 @@ def cmd_report(args: argparse.Namespace) -> int:
                     m = run_map(wd, condition, task.instance_id, context.graph, log)
                     records[condition].append(evaluate_run(logged_result(log), context.labels, context.root,
                                                            context.graph, m))
-        if other and split in _FROZEN_SPLITS:
+        if other and split in FROZEN_SPLITS:
             raise _other_prompt(split, wd.runs(split), other, prompt)
-    provisional = any(split in _FROZEN_SPLITS for split in splits)  # while runs are missing there
+    provisional = any(split in FROZEN_SPLITS for split in splits)  # while runs are missing there
     g0, basis = _g0(records, hard, frozen.get("primary", "all"), provisional)
     text = build_report(dict(records), hard, g0, repo_of,
                         _report_meta(wd, splits, frozen, prompt, records, basis, stale), basis)
@@ -570,7 +563,7 @@ def _parser() -> argparse.ArgumentParser:
                         help="Aufzeichnung der RIG, Datei oder Verzeichnis, mehrfach möglich")
     freeze.add_argument("--workers", type=_positive, default=1, help="Worker der Testläufe (Standard: 1)")
     run = command("run", cmd_run, "Agentenläufe einer Bedingung oder aller")
-    run.add_argument("--split", choices=_SPLITS, required=True,
+    run.add_argument("--split", choices=SPLITS, required=True,
                      help="Split der Aufgaben: dev für den Piloten, test und die Reserven erst nach dem Freeze")
     run.add_argument("--condition", choices=(*CONDITIONS, "all"), required=True,
                      help="Bedingung: K0 ohne Karte, K1 Aider, K3 LLM-Karte, K4 Orakel, K4s strenges Orakel; all alle")
@@ -582,7 +575,7 @@ def _parser() -> argparse.ArgumentParser:
                           "etwa nach Änderungen an Harness oder Kartenformat (einen geänderten Prompt erkennt run "
                           "selbst); nach einem Abbruch ohne --force fortsetzen")
     report = command("report", cmd_report, "Bericht mit G0-Urteil nach report.md")
-    report.add_argument("--split", choices=_SPLITS, required=True, help="auszuwertender Split")
+    report.add_argument("--split", choices=SPLITS, required=True, help="auszuwertender Split")
     report.add_argument("--with-reserve", action="store_true", help="Test und Reserve A gemeinsam auswerten")
     return parser
 
@@ -606,7 +599,7 @@ def _sizes(text: str) -> dict[str, int]:
     sizes = {}
     for item in _names(text):
         name, _, value = item.partition("=")
-        if name not in _SPLITS or not value.isdigit():
+        if name not in SPLITS or not value.isdigit():
             raise argparse.ArgumentTypeError(f"ungültige Größe {item!r}; erwartet z. B. dev=3,test=6")
         sizes[name] = int(value)
     return sizes
@@ -706,7 +699,7 @@ def _require_frozen_repo(wd: Workdir, frozen: dict[str, str]) -> None:
 
 def _maps_entries(wd: Workdir) -> dict[str, str]:
     """Preregistration entries with the maps_sha256 of each kind of map that test and the reserves have (Ruling 40)."""
-    return {_maps_key(split, kind): digest for split in _FROZEN_SPLITS for kind in MAP_KINDS
+    return {_maps_key(split, kind): digest for split in FROZEN_SPLITS for kind in MAP_KINDS
             if (digest := maps_sha256(wd, split, kind)) is not None}
 
 
@@ -720,9 +713,9 @@ _ANSWER_KEY = {"fixes": "Fix-Funktionen", "graphs": "Straßennetze", "labels": "
 def _answer_key_entries(wd: Workdir) -> dict[str, str]:
     """Preregistration entries with the SHA-256 of the fix functions, graphs and labels of each frozen split and the
     resolver of their graphs (Ruling 63)."""
-    entries = {f"{split}_{part}_sha256": digest for split in _FROZEN_SPLITS
+    entries = {f"{split}_{part}_sha256": digest for split in FROZEN_SPLITS
                for part, digest in answer_key_sha256(wd, split).items()}
-    resolvers = {graph_resolver(path) or "unbekannt" for split in _FROZEN_SPLITS for task in wd.tasks(split)
+    resolvers = {graph_resolver(path) or "unbekannt" for split in FROZEN_SPLITS for task in wd.tasks(split)
                  if (path := wd.graph_file(task.instance_id)).exists()}
     return {**entries, "graph_resolver": ", ".join(sorted(resolvers)) or "keine"}
 
@@ -744,7 +737,7 @@ def _require_frozen_maps(wd: Workdir, frozen: dict[str, str], split: str, condit
     """Refused unless the maps of split of each map condition are those the freeze hashed (Ruling 40)."""
     once = "Karten werden einmal vor dem Freeze gebaut und danach nie neu"
     for kind in conditions:
-        if kind == _MAPLESS:
+        if kind == MAPLESS:
             continue
         expected, digest = frozen.get(_maps_key(split, kind)), maps_sha256(wd, split, kind)
         if expected is None:
@@ -759,7 +752,7 @@ def _require_frozen_maps(wd: Workdir, frozen: dict[str, str], split: str, condit
 def _prepare_logs(wd: Workdir, split: str, logs: list[Path], force: bool) -> None:
     """Deals with the existing logs among logs before a run, as cmd_run describes; stamps a frozen split's folder."""
     folder, prompt = wd.runs(split), prompt_hash()
-    if split in _FROZEN_SPLITS:
+    if split in FROZEN_SPLITS:
         _require_own_runs(wd, split)
         if stale := stale_logs(logs, prompt):
             raise _other_prompt(split, folder, stale, prompt)
@@ -857,7 +850,7 @@ def _require_template() -> None:
     """Refused unless the system prompt renders for K0 and for a map condition (Ruling 35): a template broken in the
     dev pilot stops the freeze instead of the first test run."""
     try:
-        system_prompt(_MAPLESS, None)
+        system_prompt(MAPLESS, None)
         system_prompt("K4", "Karte: 0 Stationen, 0 Linien")
     except ValueError as error:
         raise Refused(f"Freeze verweigert: {error}") from None
@@ -1010,11 +1003,11 @@ def _print_selection(selection: Selection, fixes: dict[str, Any]) -> None:
     print("Ausschlüsse je Grund:" + ("" if reasons else " keine"))
     for reason, n in sorted(reasons.items()):
         print(f"- {reason}: {n}")
-    splits = [getattr(selection, name) for name in _SPLITS]
+    splits = [getattr(selection, name) for name in SPLITS]
     repos = sorted({task.repo for tasks in splits for task in tasks})
     rows = [[repo, *(str(sum(task.repo == repo for task in tasks)) for tasks in splits)] for repo in repos]
     print("Aufgaben je Split und Repo:")
-    print(_table(["Repo", *_SPLITS], [*rows, ["Summe", *(str(len(tasks)) for tasks in splits)]]))
+    print(markdown_table(["Repo", *SPLITS], [*rows, ["Summe", *(str(len(tasks)) for tasks in splits)]]))
 
 
 def _print_hard_shares(wd: Workdir, tasks: list[Task]) -> None:
@@ -1024,10 +1017,10 @@ def _print_hard_shares(wd: Workdir, tasks: list[Task]) -> None:
             counts[task.repo][0] += 1
             counts[task.repo][1] += wd.labels(task.instance_id).hard
     total = [sum(n for n, _ in counts.values()), sum(h for _, h in counts.values())]
-    rows = [[repo, str(n), str(h), _percent(h, n, sign=False)] for repo, (n, h) in sorted(counts.items())]
+    rows = [[repo, str(n), str(h), percent(h, n, sign=False)] for repo, (n, h) in sorted(counts.items())]
     print("Anteil schwerer Fälle je Repo:")
-    print(_table(["Repo", "Aufgaben", "schwer", "Anteil (%)"],
-                 [*rows, ["Summe", str(total[0]), str(total[1]), _percent(total[1], total[0], sign=False)]]))
+    print(markdown_table(["Repo", "Aufgaben", "schwer", "Anteil (%)"],
+                         [*rows, ["Summe", str(total[0]), str(total[1]), percent(total[1], total[0], sign=False)]]))
 
 
 def _print_sample(wd: Workdir, tasks: list[Task]) -> None:
@@ -1057,7 +1050,8 @@ def _print_map_summary(wd: Workdir, tasks: list[Task]) -> None:
         stations = [str(min(counts)), f"{mean(counts):.1f}"] if counts else ["–", "–"]
         tokens = str(max(m["tokens"] for m in saved)) if saved else "–"
         rows.append([kind, str(len(saved)), str(counts.count(0)), *stations, tokens])
-    print(_table(["Karte", "Karten", "ohne Stationen", "Stationen (min)", "Stationen (Mittel)", "Tokens (max)"], rows))
+    print(markdown_table(["Karte", "Karten", "ohne Stationen", "Stationen (min)", "Stationen (Mittel)",
+                          "Tokens (max)"], rows))
     if sources:
         print("K1-Quelle: " + ", ".join(f"{source} {n}" for source, n in sorted(sources.items())))
 
@@ -1120,11 +1114,6 @@ def _overall_edge_verdict(kept: dict[str, bool]) -> str:
             f"{', '.join(dropped)}). Weiter nach {'dem Urteil' if len(dropped) == 1 else 'den Urteilen'} oben.")
 
 
-def use_jedi_cache(cache: Path) -> None:
-    """Jedi's parso pickles go to <cache>/jedi instead of the user's cache, for the rest of this process."""
-    jedi.settings.cache_directory = str((cache / "jedi").resolve())
-
-
 def _coverage_summary(records: list[dict[str, Any]]) -> dict[str, Any]:
     """Tasks whose fix functions are all covered (the main number) and covered fix functions, each with its share."""
     tasks, covered = len(records), sum(record["covered"] for record in records)
@@ -1137,12 +1126,12 @@ def _print_coverage(summary: dict[str, dict[str, Any]]) -> None:
     """The share of tasks first (Ruling 34), then that of fix functions: "–" if the summary predates the ruling."""
     rows = []
     for kind, s in summary.items():
-        by_task = [str(s["tasks"]), str(s["covered"]), _percent(s["covered"], s["tasks"], sign=False)]
+        by_task = [str(s["tasks"]), str(s["covered"]), percent(s["covered"], s["tasks"], sign=False)]
         by_fix = (["–"] * 3 if "fixes" not in s
-                  else [str(s["fixes"]), str(s["covered_fixes"]), _percent(s["covered_fixes"], s["fixes"], sign=False)])
+                  else [str(s["fixes"]), str(s["covered_fixes"]), percent(s["covered_fixes"], s["fixes"], sign=False)])
         rows.append([kind, *by_task, *by_fix])
-    print(_table(["Karte", "Aufgaben", "abgedeckt", "Anteil (%)", "Fix-Funktionen", "davon abgedeckt",
-                  "Anteil Fix-Funktionen (%)"], rows))
+    print(markdown_table(["Karte", "Aufgaben", "abgedeckt", "Anteil (%)", "Fix-Funktionen", "davon abgedeckt",
+                          "Anteil Fix-Funktionen (%)"], rows))
 
 
 def _members(split: str, tasks: list[Task], conditions: Sequence[str]) -> dict[str, set[str]]:
@@ -1160,7 +1149,7 @@ def _require_inputs(wd: Workdir, by_condition: dict[str, list[Task]]) -> None:
     _require(wd.graph_file, tasks, "Straßennetze", "liniennetz graphs")
     _require(wd.labels_file, tasks, "Labels", "liniennetz labels")
     for condition, condition_tasks in by_condition.items():
-        if condition != _MAPLESS:
+        if condition != MAPLESS:
             _require(partial(wd.map_file, condition), condition_tasks, f"Karten {condition}",
                      f"liniennetz maps --kind {condition}")
 
@@ -1299,12 +1288,6 @@ def _current_commit() -> str:
     return result.stdout.strip() if result.returncode == 0 else "unbekannt"
 
 
-def _percent(part: int, whole: int, sign: bool = True) -> str:
-    if not whole:
-        return "–"
-    return f"{100 * part / whole:.1f}" + (" %" if sign else "")
-
-
 def _counted(part: int, whole: int) -> str:
     """Share part/whole with two decimals and its counts, e.g. "0.80 (39 von 49)"; "–" for the share of nothing."""
     return f"{part / whole:.2f} ({part} von {whole})" if whole else f"– ({part} von {whole})"
@@ -1315,8 +1298,3 @@ def _head(text: str, lines: int) -> str:
     rows = text.splitlines()
     shown = rows[:lines] + ([f"… ({len(rows) - lines} weitere Zeilen)"] if len(rows) > lines else [])
     return "\n".join(f"  {row}" for row in shown)
-
-
-def _table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
-    align = ["---", *["---:"] * (len(header) - 1)]
-    return "\n".join("| " + " | ".join(cells) + " |" for cells in [header, align, *rows])

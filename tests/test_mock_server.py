@@ -1,24 +1,12 @@
 import json
-import urllib.error
-import urllib.request
 
 import pytest
 
 from liniennetz.devtools import mock_server
+from tests.helpers import call
 
 OFF = {"reasoning_effort": "off", "chat_template_kwargs": {"enable_thinking": False}}
 TOOLS = [{"type": "function", "function": {"name": "suche", "parameters": {"type": "object"}}}]
-
-
-def call(server, path: str, body: dict | None = None) -> tuple[int, dict]:
-    data = None if body is None else json.dumps(body).encode()
-    request = urllib.request.Request(f"http://127.0.0.1:{server.server_port}{path}", data=data,
-                                     headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(request, timeout=5) as response:
-            return response.status, json.loads(response.read())
-    except urllib.error.HTTPError as error:
-        return error.code, json.loads(error.read() or b"{}")
 
 
 def chat(**extra) -> dict:

@@ -37,6 +37,7 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from liniennetz.config import AIDER_VERSION
 from liniennetz.graph.model import CodeGraph
 from liniennetz.maps import aider_map, aider_rank
 from liniennetz.maps.aider_map import (AiderRanking, RankedTag, aider_version, ranking_scores, run_aider_map,
@@ -280,18 +281,45 @@ def test_parallel_calls_on_one_tree_take_turns(tmp_path, monkeypatch):
         assert list(pool.map(lambda _: run_aider_map(tmp_path, 3000), range(4))) == ["karte"] * 4
     assert overlaps == [] and list(tmp_path.iterdir()) == []
 
-@pytest.mark.skipif(shutil.which("aider") is None, reason="aider ist nicht installiert")
-def test_real_aider_maps_a_checkout_and_leaves_it_unchanged(tmp_path):
+needs_aider = pytest.mark.skipif(shutil.which("aider") is None, reason="aider ist nicht installiert")
+
+def minirepo_checkout(tmp_path):
+    """A git work tree of the fixture repo, as a checkout is, and git -C <tree> for it."""
     tree = tmp_path / "minirepo"
-    shutil.copytree(FIX, tree)
+    shutil.copytree(FIX, tree, ignore=shutil.ignore_patterns("__pycache__"))
     def git(*args):
         return subprocess.run(["git", "-C", str(tree), *args],
                               capture_output=True, text=True, check=True).stdout
     git("init", "-q"); git("add", "-A")
     git("-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", "x")
+    return tree, git
+
+@needs_aider
+def test_real_aider_maps_a_checkout_and_leaves_it_unchanged(tmp_path, monkeypatch):
+    # The cross-check gets the helper's minimal environment: no aider configuration or key of the developer, an empty
+    # HOME and litellm's bundled cost map, so that nothing is downloaded (quality-7).
+    for name in list(os.environ):
+        if name != "PATH":
+            monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("LITELLM_LOCAL_MODEL_COST_MAP", "True")
+    (tmp_path / "home").mkdir()
+    tree, git = minirepo_checkout(tmp_path)
     text = run_aider_map(tree, 1000)
     g = build_graph(tree)
     assert set(aider_scores(text, g)) == set(g.nodes)
+    assert git("status", "--porcelain", "--ignored") == ""
+
+@needs_aider
+def test_real_aider_ranks_a_checkout_through_the_helper_as_k1_does(tmp_path):
+    # quality-7: K1's own path against the real aider, run_aider_ranking -> aider_rank.py -> RepoMap.get_ranked_tags,
+    # and the version that maps --kind K1 checks first (Ruling 43).
+    tree, git = minirepo_checkout(tmp_path)
+    ranking = run_aider_ranking(tree)
+    g = build_graph(tree)
+    scores = ranking_scores(ranking.tags, g)
+    assert aider_version() == ranking.version == AIDER_VERSION
+    assert {"shop/pricing.py::compute_total", "shop/pricing.py::apply_discount"} <= set(scores) <= set(g.non_test_ids())
     assert git("status", "--porcelain", "--ignored") == ""
 
 # Ruling 23: K1 scores come from aider's own ranking (RepoMap.get_ranked_tags, run by the helper aider_rank.py under

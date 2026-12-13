@@ -31,8 +31,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any
 
-from liniennetz.cli import Refused, use_jedi_cache
-from liniennetz.config import AIDER_VERSION
+from liniennetz.config import AIDER_VERSION, MAPPED_SPLITS, SPLITS
 from liniennetz.data.repos import CommitNotFound, checkout, github_url, tree_path
 from liniennetz.data.tasks import Task
 from liniennetz.eval.answer import canonicalize
@@ -42,18 +41,18 @@ from liniennetz.harness.llm import ServerDown, llama_token_counter
 from liniennetz.maps.llm_map import summary_paths
 from liniennetz.maps.model import choose_k
 from liniennetz.pipeline import Workdir, read_json, read_jsonl, run_map
+from liniennetz.shared import (DEFAULT_CACHE, DEFAULT_SERVER, DEFAULT_WORK, Refused, markdown_table, percent,
+                               use_jedi_cache)
 
-_SPLITS = ("dev", "test", "reserve_a", "reserve_b")
-_MAPPED_SPLITS = ("dev", "test", "reserve_a")  # those with maps and runs: their checkouts stay
 _LONG_FILES = 3  # per repo
 _MAX_PAGERANK_SHARE = 0.05  # Ruling 32: more PageRank among the test tasks is looked into before the freeze
 _REASONS = 3  # why PageRank stood in, for so many K1 maps
 _PILOT_COLUMNS = ("Läufe", "Aufrufe", "length", "abgeschnitten", "Cache leer", "Cache Schritt 1", "Fehler:",
                   "llm_error", "ohne Werkzeug", "unlesbar")
 _OPTIONS: dict[str, dict[str, Any]] = {  # the CLI's defaults
-    "work": {"type": Path, "default": Path("data/phase0"), "help": "Arbeitsverzeichnis (Standard: data/phase0)"},
-    "cache": {"type": Path, "default": Path("cache"), "help": "Repo-Cache (Standard: cache)"},
-    "server": {"default": "http://localhost:8080", "help": "Inferenzserver ohne /v1 (Standard: http://localhost:8080)"},
+    "work": {"type": Path, "default": DEFAULT_WORK, "help": f"Arbeitsverzeichnis (Standard: {DEFAULT_WORK})"},
+    "cache": {"type": Path, "default": DEFAULT_CACHE, "help": f"Repo-Cache (Standard: {DEFAULT_CACHE})"},
+    "server": {"default": DEFAULT_SERVER, "help": f"Inferenzserver ohne /v1 (Standard: {DEFAULT_SERVER})"},
 }
 
 
@@ -78,7 +77,7 @@ def cmd_prune_trees(args: argparse.Namespace) -> int:
     The lines are meant for `| sh` once checked: a checkout that is needed again is rebuilt from its mirror.
     """
     wd = Workdir(args.work)
-    needed = {tree_path(github_url(task.repo), task.base_commit, args.cache) for task in _tasks(wd, _MAPPED_SPLITS)}
+    needed = {tree_path(github_url(task.repo), task.base_commit, args.cache) for task in _tasks(wd, MAPPED_SPLITS)}
     trees = args.cache / "trees"
     spare = sorted(tree for tree in trees.iterdir() if tree.is_dir() and tree not in needed) if trees.is_dir() else []
     for tree in spare:
@@ -108,7 +107,7 @@ def cmd_long_files(args: argparse.Namespace) -> int:
     files K3 sums up count, those with a non-test function of the task's graph (rig-11); a file the server refuses to
     count (an HTTP error other than an outage) is named with its status."""
     wd = Workdir(args.work)
-    if not (trees := _one_tree_per_repo(_tasks(wd, _MAPPED_SPLITS), args.cache)):
+    if not (trees := _one_tree_per_repo(_tasks(wd, MAPPED_SPLITS), args.cache)):
         raise Refused(f"Keine Checkouts der Aufgaben unter {args.cache / 'trees'}; zuerst `liniennetz graphs`.")
     count = llama_token_counter(args.server)
     for repo, task, tree in trees:
@@ -131,12 +130,12 @@ def cmd_k1_sources(args: argparse.Namespace) -> int:
     """Per split the sources and aider versions of the K1 maps and the PageRank share; then the verdict on the
     PageRank share among the test tasks, the maps of another aider version and why PageRank stood in."""
     wd = Workdir(args.work)
-    maps = {split: {task.instance_id: _k1_map(wd, task) for task in _tasks(wd, (split,))} for split in _MAPPED_SPLITS}
+    maps = {split: {task.instance_id: _k1_map(wd, task) for task in _tasks(wd, (split,))} for split in MAPPED_SPLITS}
     for split, by_task in maps.items():
         labels = Counter(_source_label(m) for m in by_task.values())
         pagerank = _pagerank_ids(by_task)
         print(f"{split}: {', '.join(f'{label} {n}' for label, n in sorted(labels.items()))}; "
-              f"PageRank {_percent(len(pagerank), len(by_task))} ({len(pagerank)} von {len(by_task)})")
+              f"PageRank {percent(len(pagerank), len(by_task))} ({len(pagerank)} von {len(by_task)})")
     print(pagerank_verdict(len(_pagerank_ids(maps["test"])), len(maps["test"])))
     found = [m for by_task in maps.values() for m in by_task.values() if m is not None]
     if others := Counter(m["aider_version"] for m in found if m.get("aider_version") not in (None, AIDER_VERSION)):
@@ -154,7 +153,7 @@ def cmd_k1_sources(args: argparse.Namespace) -> int:
 def pagerank_verdict(pagerank: int, tasks: int) -> str:
     """The verdict on pagerank PageRank maps among the K1 maps of tasks test tasks: a share of at most
     _MAX_PAGERANK_SHARE is fine, a larger one is looked into before the freeze."""
-    share, limit = f"{_percent(pagerank, tasks)} ({pagerank} von {tasks})", f"{100 * _MAX_PAGERANK_SHARE:g} %"
+    share, limit = f"{percent(pagerank, tasks)} ({pagerank} von {tasks})", f"{100 * _MAX_PAGERANK_SHARE:g} %"
     if tasks and pagerank / tasks > _MAX_PAGERANK_SHARE:
         return f"PageRank unter den Testaufgaben: {share}, mehr als {limit}: vor dem Freeze untersuchen (Ruling 32)."
     return f"PageRank unter den Testaufgaben: {share}, höchstens {limit}."
@@ -165,7 +164,7 @@ def cmd_k3_selections(args: argparse.Namespace) -> int:
     few: such a bucket's K3 maps are at a disadvantage, which makes "K4 vor K3" easier to meet."""
     wd = Workdir(args.work)
     at: dict[tuple[str, str], Task] = {}
-    for task in _tasks(wd, _MAPPED_SPLITS):
+    for task in _tasks(wd, MAPPED_SPLITS):
         at.setdefault((task.repo, task.base_commit), task)
     rows = [(task, read_json(path)) for (repo, commit), task in at.items()
             if (path := wd.selection_file(repo, commit)).exists()]
@@ -190,7 +189,7 @@ def cmd_pilot(args: argparse.Namespace) -> int:
         raise Refused(f"Keine Protokolle unter {wd.runs('dev')}; zuerst den Pilotlauf: "
                       f"`rig/night.sh --split dev --condition all`.")
     rows = [[condition, *(str(counts[condition][column]) for column in _PILOT_COLUMNS)] for condition in sorted(counts)]
-    print(_table(["Bedingung", *_PILOT_COLUMNS], rows))
+    print(markdown_table(["Bedingung", *_PILOT_COLUMNS], rows))
     return 0
 
 
@@ -285,7 +284,7 @@ def _tasks(wd: Workdir, splits: Sequence[str]) -> list[Task]:
 
 def _task(wd: Workdir, instance_id: str) -> Task:
     """The task instance_id from the task lists there are; Refused without any list or without the task."""
-    lists = [split for split in _SPLITS if wd.tasks_file(split).exists()] or _SPLITS
+    lists = [split for split in SPLITS if wd.tasks_file(split).exists()] or SPLITS
     if task := next((task for task in _tasks(wd, lists) if task.instance_id == instance_id), None):
         return task
     raise Refused(f"Aufgabe {instance_id} steht in keiner Aufgabenliste unter {wd.root}; check-edges nennt die "
@@ -331,14 +330,6 @@ def _k1_errors(wd: Workdir) -> dict[str, str | None]:
     records = read_jsonl(path) if path.exists() else []
     return {record["instance_id"]: record.get("error") for record in records if record.get("step") == "map"}
 
-
-def _percent(part: int, whole: int) -> str:
-    return f"{100 * part / whole:.1f} %" if whole else "–"
-
-
-def _table(header: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
-    align = ["---", *["---:"] * (len(header) - 1)]
-    return "\n".join("| " + " | ".join(cells) + " |" for cells in [header, align, *rows])
 
 
 if __name__ == "__main__":

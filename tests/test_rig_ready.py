@@ -8,7 +8,7 @@ from liniennetz import cli
 from liniennetz.config import REASONING_EFFORTS
 from liniennetz.devtools import mock_server
 from liniennetz.rig import ready
-from tests.test_pipeline import Server
+from tests.helpers import Server
 
 ENGINE_LINES = """\
 [strata] 2026-12-14 01:00:00 engine started: build/strata --serve --pack /p --suffix-draft 0

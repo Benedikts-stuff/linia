@@ -16,9 +16,7 @@ from liniennetz.harness.llm import llama_token_counter
 from liniennetz.harness.log import RunLogger
 from liniennetz.maps.model import build_map
 from liniennetz.pipeline import write_json
-from tests.helpers import SCORES, words
-from tests.test_mock_server import call
-from tests.test_pipeline import runnable
+from tests.helpers import SCORES, call, runnable, words
 
 
 def start(flavor):

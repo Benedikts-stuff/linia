@@ -5,18 +5,11 @@ from liniennetz.graph.build import build_graph
 from liniennetz.harness.llm import FakeLLM, LLMReply, ServerDown
 from liniennetz.labels.routes import label_task
 from liniennetz.maps.model import build_map
-from liniennetz.pipeline import TaskContext, agreement, preregistration_text, probe_tools, run_condition
-from tests.helpers import FIX, FIXDIR, SCORES, reply_tool, words
+from liniennetz.pipeline import agreement, preregistration_text, probe_tools, run_condition
+from tests.helpers import (FIX, FIXDIR, FIXES, ISSUE, SCORES, K3Model, closed_port_url, commit_all, context, failing_goto,
+                           git, make_mirror, reply_tool, runnable, words, workdir_with_tasks)
 
-ISSUE = (FIXDIR / "issues" / "discount.md").read_text()
-FIXES = {"shop/pricing.py::apply_discount"}
 FIXES_LIST = sorted(FIXES)
-
-def context():
-    g = build_graph(FIX)
-    labels = label_task("t1", "o/shop", ISSUE, FIXES, g)
-    return {"t1": TaskContext(root=FIX, graph=g, labels=labels,
-                              maps={"K4": build_map("K4", SCORES, g, words, budget=10_000)})}
 
 def test_run_condition_evaluates_and_resumes(tmp_path):
     task = Task("t1", "o/shop", "c", ISSUE, "")
@@ -62,9 +55,7 @@ import json
 import os
 import shutil
 import subprocess
-import threading
 from dataclasses import replace
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import jedi
 from liniennetz import cli, pipeline
 from liniennetz.data.tasks import save_tasks_jsonl
@@ -79,123 +70,6 @@ from liniennetz.pipeline import (Workdir, build_k3_maps, check_health, evaluate_
 
 PATCH = {name: (FIXDIR / "patches" / f"{name}.diff").read_text()
          for name in ("discount", "inside_body", "module_only", "new_function")}
-
-def git(repo, *args, env=None):
-    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, check=True,
-                            env={**os.environ, **(env or {})})
-    return result.stdout.strip()
-
-def commit_all(repo, message, day=1):
-    date = {"GIT_AUTHOR_DATE": f"2020-01-{day:02d}T00:00:00", "GIT_COMMITTER_DATE": f"2020-01-{day:02d}T00:00:00"}
-    git(repo, "add", "-A")
-    git(repo, "-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", "commit", "-qm", message,
-        "--allow-empty", env=date)
-    return git(repo, "rev-parse", "HEAD")
-
-def make_mirror(tmp_path, *changes):
-    """Cache with a bare mirror of o/shop: the minirepo, then one commit per dict {path: text or None to delete}.
-
-    Returns the cache and the commits, oldest first, a day apart.
-    """
-    src = tmp_path / "src"
-    shutil.copytree(FIX, src, ignore=shutil.ignore_patterns("__pycache__"))
-    git(src, "init", "-q")
-    commits = []
-    for day, change in enumerate([{}, *changes], start=1):
-        for path, text in change.items():
-            (src / path).unlink() if text is None else (src / path).write_text(text)
-        commits.append(commit_all(src, f"v{day}", day))
-    cache = tmp_path / "cache"
-    subprocess.run(["git", "clone", "-q", "--bare", str(src), str(cache / "mirrors" / "o__shop.git")],
-                   capture_output=True, check=True)
-    return cache, commits
-
-def completion(name, arguments=None, content=None):
-    calls = [] if name is None else [{"id": "call_1", "type": "function",
-                                      "function": {"name": name, "arguments": json.dumps(arguments)}}]
-    message = {"role": "assistant", "content": content, **({"tool_calls": calls} if calls else {})}
-    return {"id": "c1", "object": "chat.completion", "created": 0, "model": "qwen4",
-            "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
-            "usage": {"prompt_tokens": 50, "completion_tokens": 7, "total_tokens": 57}}
-
-def offered_ids(prompt):
-    """Function ids listed in a K3 selection prompt, in their order."""
-    return [line.strip() for line in prompt.splitlines() if line.startswith("  ") and "::" in line]
-
-class Server:
-    """Stand-in for llama-server on a free port of 127.0.0.1.
-
-    GET /health answers health and GET /props props; POST /tokenize counts one token per word. A chat request with
-    only the tool suche gets a call of suche (or probe, a status and body), one with other tools a call of antworte
-    with answer; without tools a K3 selection prompt gets the offered ids as JSON list, any other prompt one
-    sentence. Other paths answer 404.
-    """
-
-    def __init__(self, health=(200, {"status": "ok"}), answer=("apply_discount",), probe=None):
-        self.health, self.answer, self.probe, self.chats, self.bodies = health, list(answer), probe, 0, []
-        self.props = {"build_info": "b5000-abc123", "model_path": "/m/qwen4.gguf"}
-        stub = self
-
-        class Handler(BaseHTTPRequestHandler):
-            def do_GET(self):
-                stub._send(self, *{"/health": stub.health, "/props": (200, stub.props)}.get(self.path, (404, {})))
-
-            def do_POST(self):
-                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"null")
-                stub._send(self, *stub._post(self.path, body))
-
-            def log_message(self, *args):
-                pass
-
-        self._http = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.url = f"http://127.0.0.1:{self._http.server_address[1]}"
-        threading.Thread(target=self._http.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
-
-    def _post(self, path, body):
-        if path == "/tokenize":
-            return 200, {"tokens": body["content"].split()}
-        if path != "/v1/chat/completions":
-            return 404, {}
-        self.chats += 1
-        self.bodies.append(body)
-        tools = [tool["function"]["name"] for tool in body.get("tools", [])]
-        prompt = body["messages"][-1]["content"]
-        if tools == ["suche"]:
-            return self.probe or (200, completion("suche", {"text": "compute_total"}))
-        if tools:
-            return 200, completion("antworte", {"funktionen": self.answer, "begruendung": ["weil"] * len(self.answer)})
-        if "JSON-Liste" in prompt:
-            return 200, completion(None, content=json.dumps(offered_ids(prompt)))
-        return 200, completion(None, content="Eine Datei des Shops.")
-
-    @staticmethod
-    def _send(handler, status, value):
-        data = json.dumps(value).encode()
-        handler.send_response(status)
-        handler.send_header("Content-Type", "application/json")
-        handler.send_header("Content-Length", str(len(data)))
-        handler.end_headers()
-        handler.wfile.write(data)
-
-    def close(self):
-        self._http.shutdown()
-        self._http.server_close()
-
-@pytest.fixture
-def server():
-    servers = []
-    def start(**kwargs):
-        servers.append(Server(**kwargs))
-        return servers[-1]
-    yield start
-    for stub in servers:
-        stub.close()
-
-def closed_port_url():
-    import socket
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return f"http://127.0.0.1:{s.getsockname()[1]}"
 
 # --- pipeline ---
 
@@ -470,18 +344,6 @@ def test_a_k1_map_names_its_source_the_aider_version_and_the_ranking(tmp_path, m
     [record] = pipeline.read_jsonl(wd.build_file("K1"))
     assert {key: record.get(key) for key in named} == named and record["error"] is None and "map_tokens" not in record
 
-class K3Model:
-    """LLM for K3: one sentence per file summary; a selection gets all offered ids in their order."""
-
-    def __init__(self):
-        self.calls = 0
-
-    def chat(self, messages, tools=None, max_tokens=1024):
-        self.calls += 1
-        prompt = messages[-1]["content"]
-        text = json.dumps(offered_ids(prompt)) if "JSON-Liste" in prompt else "Eine Datei des Shops."
-        return LLMReply(text, (), 10, 2)
-
 def test_k3_picks_per_time_bucket_and_anew_when_stations_are_lost(tmp_path):
     billing = (FIX / "shop" / "billing.py").read_text().split("\ndef render_pdf")[0] + "\n"
     cache, commits = make_mirror(tmp_path, {"shop/billing.py": billing}, {}, {})  # render_pdf gone from day 2 on
@@ -525,13 +387,6 @@ def test_k3_picks_anew_for_a_task_whose_bucket_selection_is_empty(tmp_path):
                                                                 "shop/pricing.py::apply_discount"]
 
 # --- CLI ---
-
-def workdir_with_tasks(root, splits=("dev", "test", "reserve_a", "reserve_b")):
-    wd = Workdir(root)
-    root.mkdir(parents=True, exist_ok=True)
-    for split in splits:
-        save_tasks_jsonl([Task(f"{split}-1", "o/shop", "c" * 40, ISSUE, "")], wd.tasks_file(split))
-    return wd
 
 def test_maps_summary_counts_the_maps_without_stations(tmp_path, capsys):
     # Ruling 28: per kind the maps without stations (close to K0) and the smallest and mean number of stations.
@@ -721,17 +576,6 @@ def test_pool_workers_keep_jedi_cache_below_the_cache_dir(tmp_path):
     cli._each(record_jedi_cache, [(tmp_path / "a.txt",), (tmp_path / "b.txt",)], 2, "jedi", cache)
     expected = str((cache / "jedi").resolve())
     assert (tmp_path / "a.txt").read_text() == (tmp_path / "b.txt").read_text() == expected
-
-def runnable(tmp_path, iid):
-    """Work dir and cache in which run can take iid under K0 (no maps): graph, labels and a checked-out tree."""
-    wd = workdir_with_tasks(tmp_path / "work")
-    g = build_graph(FIX)
-    write_json(wd.graph_file(iid), g.to_json())
-    write_json(wd.labels_file(iid), label_task(iid, "o/shop", ISSUE, FIXES, g).to_json())
-    tree = tmp_path / "cache" / "trees" / f"o__shop@{'c' * 12}"
-    shutil.copytree(FIX, tree, ignore=shutil.ignore_patterns("__pycache__"))
-    (tree / ".liniennetz-ok").touch()  # checkout finds the tree without git
-    return wd, tmp_path / "cache"
 
 def test_run_on_dev_runs_logs_of_another_prompt_again_and_force_runs_all(tmp_path, monkeypatch, server, capsys):
     wd, cache = runnable(tmp_path, "dev-1")
@@ -1280,7 +1124,6 @@ def test_coverage_of_a_task_searches_the_ball_of_each_fix_function_once(tmp_path
 
 def test_graphs_count_the_jedi_errors_in_the_stats_and_the_summary(tmp_path, monkeypatch, server, capsys):
     # Ruling 62: a call site at which Jedi raises stays unresolved; the count goes into stats.jsonl and the summary.
-    from tests.test_graph_build import failing_goto
     run = fixture_run(tmp_path, monkeypatch, server(), capsys)
     wd = Workdir(tmp_path / "work")
     assert "Jedi-Fehler" not in run("graphs")[1]

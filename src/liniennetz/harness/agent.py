@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from liniennetz.config import LLM_ERROR_LIMIT, MAX_CONTEXT_TOKENS, MAX_STEPS
+from liniennetz.config import LLM_ERROR_LIMIT, MAPLESS, MAX_CONTEXT_TOKENS, MAX_STEPS
 from liniennetz.data.tasks import Task
 from liniennetz.harness.llm import LLMClient, LLMReply, ServerDown
 from liniennetz.harness.log import RunLogger
@@ -18,7 +18,6 @@ from liniennetz.tokens import TokenCounter
 _PROMPT_FILE = Path(__file__).parent / "prompts" / "system.md"
 _MAP_SEPARATOR = "\n---KARTE---\n"  # a line of its own between the general part and the map part
 _MAP_PLACEHOLDER = "{karte}"
-_MAPLESS_CONDITION = "K0"
 _HINT = "Bitte nutze ein Werkzeug oder `antworte`."
 
 
@@ -67,8 +66,8 @@ def system_prompt(condition: str, map_text: str | None) -> str:
     K0 is the only condition without a map, so a map_text that does not fit the condition raises ValueError, and
     so does a broken template (see _template_parts), whatever the condition.
     """
-    if (map_text is None) != (condition == _MAPLESS_CONDITION):
-        raise ValueError(f"Bedingung {condition} passt nicht zum Kartentext: nur {_MAPLESS_CONDITION} "
+    if (map_text is None) != (condition == MAPLESS):
+        raise ValueError(f"Bedingung {condition} passt nicht zum Kartentext: nur {MAPLESS} "
                          f"läuft ohne Karte, jede andere Bedingung mit.")
     general, map_part = _template_parts()
     if map_text is None:
