@@ -71,8 +71,9 @@ def select_stations(summaries: dict[str, str], graph: CodeGraph, k: int, llm: LL
     The model sees an entry "path: summary" with the file's non-test ids for each file that has a summary
     and such functions in graph. If all entries fit in batch_tokens, one call asks for the k most important
     ids, most important first. Otherwise each batch of entries first gives ceil(2k * batch tokens / all
-    tokens) candidates, and a last call picks k of them. An answer without a valid JSON list gets one more
-    try with a hint, then counts as empty. Ids that were not offered, and repeats, are dropped.
+    tokens) candidates, and a last call picks k of them. An answer that the token limit cut off keeps the
+    complete ids of its list; an answer without a valid JSON list or such ids gets one more try with a hint,
+    then counts as empty. Ids that were not offered, and repeats, are dropped.
     """
     by_file = _non_test_ids_by_file(graph)
     entries = [(path, summaries[path], by_file[path]) for path in sorted(summaries) if path in by_file]
@@ -174,14 +175,39 @@ def _selection_prompt(entries: list[_Entry], n: int) -> str:
 
 
 def _ask_for_list(llm: LLMClient, prompt: str, max_tokens: int) -> list:
-    """The JSON list in the answer to prompt; after one more try with a hint, an empty list."""
+    """The JSON list in the answer to prompt; after one more try with a hint, an empty list.
+
+    An answer that max_tokens cut off keeps the complete ids of its list: Qwen4 often names more ids than asked for,
+    most important first, and runs into the limit (K3 build on the RIG, 2026-12-14).
+    """
     messages = [{"role": "user", "content": prompt}]
     reply = llm.chat(messages, max_tokens=max_tokens)
-    if (items := _first_json_list(reply.content)) is not None:
+    if (items := _answer_list(reply)) is not None:
         return items
     messages += [{"role": "assistant", "content": reply.content or ""},
                  {"role": "user", "content": _RETRY_HINT}]
-    return _first_json_list(llm.chat(messages, max_tokens=max_tokens).content) or []
+    return _answer_list(llm.chat(messages, max_tokens=max_tokens)) or []
+
+
+def _answer_list(reply: LLMReply) -> list | None:
+    if (items := _first_json_list(reply.content)) is not None:
+        return items
+    return (_cut_off_ids(reply.content) or None) if reply.finish_reason == "length" else None
+
+
+def _cut_off_ids(text: str | None) -> list[str]:
+    """The complete string items of the list that starts at the first "[" of text and is cut off."""
+    start = (text or "").find("[")
+    if start < 0:
+        return []
+    decoder, items, pos = json.JSONDecoder(), [], start + 1
+    while True:
+        pos = len(text) - len(text[pos:].lstrip(" \t\r\n,"))
+        try:
+            item, pos = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            return [item for item in items if isinstance(item, str)]
+        items.append(item)
 
 
 def _first_json_list(text: str | None) -> list | None:

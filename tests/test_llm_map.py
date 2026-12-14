@@ -78,6 +78,22 @@ def test_select_stations_gives_up_after_one_more_try():
     assert select_stations({"shop/repo.py": "Speichert."}, build_graph(FIX), 30, llm, words) == []
     assert len(llm.calls) == 2
 
+def test_an_answer_cut_off_at_the_token_limit_keeps_its_complete_ids():
+    # On the RIG, Qwen4 named two to three times the ids asked for, most important first, and ran into max_tokens;
+    # the open list was thrown away, also after the second try (K3 build, 2026-12-14).
+    cut = LLMReply('[\n  "shop/repo.py::save_order",\n  "shop/pricing.py::compute_total",\n  "shop/pricing.py::apply_d',
+                   (), 1, 1, finish_reason="length")
+    summaries = {"shop/repo.py": "Speichert.", "shop/pricing.py": "Preise."}
+    llm = FakeLLM([cut])
+    assert select_stations(summaries, build_graph(FIX), 30, llm, words) == [
+        "shop/repo.py::save_order", "shop/pricing.py::compute_total"]
+    assert len(llm.calls) == 1
+    # cut off without a complete id, or with objects instead of ids: the second try as before
+    for first in ('["shop/repo.py::sa', '[{"id": "shop/repo.py::save_order", "reason": "Speich'):
+        llm = FakeLLM([LLMReply(first, (), 1, 1, finish_reason="length"), LLMReply('["shop/repo.py::save_order"]', (), 1, 1)])
+        assert select_stations(summaries, build_graph(FIX), 30, llm, words) == ["shop/repo.py::save_order"]
+        assert len(llm.calls) == 2
+
 def test_select_stations_keeps_offered_ids_once_and_at_most_k():
     answer = ('Gern:\n```json\n["shop/pricing.py::compute_total", 7, "tests/test_api.py::test_create_order", '
               '"shop/repo.py::save_order", "shop/pricing.py::compute_total", {"id": 1}, '
