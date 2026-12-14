@@ -37,7 +37,10 @@ if [ -e "$shared" ]; then
   echo "$shared existiert: löschen, sonst gelten gespeicherte Chat-Einstellungen für jede Anfrage" >&2; exit 1
 fi
 command -v nvidia-smi >/dev/null || { echo "nvidia-smi fehlt: NVIDIA-Treiber prüfen" >&2; exit 1; }
-busy=$(nvidia-smi --query-compute-apps=pid,process_name --format=csv,noheader 2>/dev/null | sed '/^$/d' || true)
+# Desktop programs (gnome-shell, Browser) stehen mit einigen 100 MiB immer in der Liste; erst ab 1 GiB rechnet dort
+# ein Modell. Wenig freies VRAM fängt die Bereitschaftsprüfung ab (engine-log: freies VRAM).
+busy=$(nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader,nounits 2>/dev/null \
+       | awk -F', ' '$NF + 0 >= 1024' || true)
 if [ -n "$busy" ]; then
   printf 'Auf der GPU rechnet schon ein Prozess:\n%s\n' "$busy" >&2; exit 1
 fi

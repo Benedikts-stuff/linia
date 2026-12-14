@@ -129,15 +129,15 @@ Abschnitt 11, aus diesen Notizen.
    git -C ~/strata rev-parse HEAD
    git -C ~/strata status --porcelain
    grep -E '^STRATA_WINDOW_MAX_T' ~/strata/build/CMakeCache.txt
-   sha256sum ~/strata-packs/packs/qwen4-gsq-iq3xxs/tokenizer/chat_template.jinja
+   tr -d '\r' < ~/strata-packs/packs/qwen4-gsq-iq3xxs/tokenizer/chat_template.jinja | sha256sum
    ls ~/.config/strata/presets
    ```
    Erwartet:
    - Der Commit ist `a72b5ff…`, und `git status --porcelain` gibt nichts aus.
    - `STRATA_WINDOW_MAX_T` ist 64. Bei `auto` oder 16 werden die Lookup-Fenster gekappt. Das ist ohne
      Prompt-Lookup (unten) unkritisch, wird aber im Freeze festgehalten.
-   - `chat_template.jinja` hat den SHA-256 `33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0`
-     (gepinntes Qwen4-Template). Weicht der Hash ab, erkennt Strata die Familie womöglich nicht als `qwen4`
+   - `chat_template.jinja` hat ohne CR den SHA-256 `fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f`
+     (gepinntes Qwen4-Template; Strata pinnt die HF-Datei mit CRLF als `33d8fe1c…`, das Pack schreibt sie mit LF). Weicht der Hash ab, erkennt Strata die Familie womöglich nicht als `qwen4`
      und rendert still ein anderes Template. Die Bereitschaftsprüfung fängt das ab (`family`).
    - `~/.config/strata/presets` gibt es nicht. Gespeicherte Tuning-Presets schreibt der Start ohnehin
      nicht mehr um (`STRATA_NO_PRESET=1`).
@@ -642,7 +642,7 @@ verrauschter. Qwen4 reagiert ungewöhnlich empfindlich auf numerische Unterschie
    Zeile von `nvcc.txt` nennt den Compiler, etwa `nvcc: /usr/local/cuda-13.4/bin/nvcc`; steht in der Datei
    `(Exit-Code 127)`, fand das Skript keinen: in die Memo-Notizen. `rg --version` nennt die ripgrep-Version, die der
    Freeze festhält. `chat-template-check.txt` sagt
-   `chat_template.jinja = gepinntes Qwen4-Template (33d8fe1cbc49…)`. Steht dort `ABWEICHUNG: …`, nicht einfrieren:
+   `chat_template.jinja = gepinntes Qwen4-Template (fa5c7fb06ab4…)`. Steht dort `ABWEICHUNG: …`, nicht einfrieren:
    Das Pack hat nicht das gepinnte Qwen4-Template (Abschnitt 1, Punkt 6), und alles, was das Modell seither
    beantwortet hat, lief womöglich mit einem anderen Template. Das gepinnte Template wiederherstellen, Strata neu
    starten und prüfen (Abschnitt 2), dann die Schritte neu, die das Modell fragen: Probe (Abschnitt 3), K3 samt

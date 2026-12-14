@@ -15,8 +15,9 @@ C=${STRATA_CONFIG:-$HERE/strata-qwen4-liniennetz.json}
 RIG=${RIG_DIR:-$HOME/liniennetz-rig}
 OUT=${1:-$RIG/record}
 mkdir -p "$OUT"
-# Pinned Qwen4 template (Strata terminal/strata_control/qwen4_family.py, Qwen/Qwen4-35B-A3B rev 849378c8).
-QWEN4_TEMPLATE_SHA256=33d8fe1cbc49b3320af4afe54b00b9cb14dbf26745e2284fa601bbf46eb958e0
+# Pinned Qwen4 template (Strata terminal/strata_control/qwen4_family.py, Qwen/Qwen4-35B-A3B rev 849378c8), hashed
+# without CR: Strata pins the HF file with CRLF (33d8fe1c…, 11,897 bytes), the pack writes the same text with LF.
+QWEN4_TEMPLATE_SHA256=fa5c7fb06ab489f810663114f507c0473460162d89721c3b6b85081a1b65da4f
 
 # run FILE CMD...: the command's output (stdout and stderr) in $OUT/FILE, a failure noted at the end
 run() {
@@ -58,7 +59,7 @@ run tokenizer.sha256 sha256sum "$tok/vocab.json" "$tok/merges.txt" "$tok/token_t
   "$tok/chat_template.jinja"
 run tokenizer-pre.txt python3 -c 'import json, sys; c = json.load(open(sys.argv[1]));
 print("pre =", c.get("pre"), "| ignore_merges =", c.get("ignore_merges"))' "$tok/tokenizer.json"
-actual=$(sha256sum "$tok/chat_template.jinja" 2>/dev/null | cut -d' ' -f1)
+actual=$([ -f "$tok/chat_template.jinja" ] && tr -d '\r' < "$tok/chat_template.jinja" | sha256sum | cut -d' ' -f1 || true)
 if [ "$actual" = "$QWEN4_TEMPLATE_SHA256" ]; then
   echo "chat_template.jinja = gepinntes Qwen4-Template ($actual)" > "$OUT/chat-template-check.txt"
 else

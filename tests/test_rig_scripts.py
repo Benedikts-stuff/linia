@@ -249,3 +249,34 @@ def test_record_takes_the_memlock_limit_of_the_running_server(tmp_path):
             server.kill()
     expected = [line for line in limits if line.startswith(("Limit", "Max locked memory"))]
     assert (out / "memlock.txt").read_text().splitlines() == expected and len(expected) == 2
+
+
+def test_record_compares_the_template_without_carriage_returns(tmp_path):
+    # Strata pins the HF template with CRLF, the pack writes it with LF: the same text must give the same hash.
+    import hashlib
+    (tmp_path / "pack" / "tokenizer").mkdir(parents=True)
+    (tmp_path / "pack" / "tokenizer" / "chat_template.jinja").write_bytes(b"{{ a }}\r\n{{ b }}\r\n")
+    check = (record(tmp_path) / "chat-template-check.txt").read_text()
+    assert hashlib.sha256(b"{{ a }}\n{{ b }}\n").hexdigest() in check
+
+
+@pytest.mark.parametrize("mib, refused", [(260, False), (5000, True)])
+def test_start_strata_refuses_only_a_gpu_process_with_a_model(tmp_path, mib, refused):
+    # A desktop (gnome-shell, browser) always holds a few 100 MiB; only a model-sized process blocks the start.
+    bin_dir, strata = tmp_path / "bin", tmp_path / "strata"
+    for folder in (bin_dir, strata / "build", strata / ".venv" / "bin"):
+        folder.mkdir(parents=True)
+    fakes = {bin_dir / "nvidia-smi": f"#!/bin/sh\necho '7337, /usr/bin/gnome-shell, {mib}'\n",
+             bin_dir / "curl": "#!/bin/sh\nexit 7\n", strata / "build" / "strata": "",
+             strata / ".venv" / "bin" / "python": "#!/bin/sh\necho server-gestartet\n"}
+    for path, text in fakes.items():
+        path.write_text(text)
+        path.chmod(0o755)
+    config = tmp_path / "strata-config.json"
+    config.write_text(json.dumps({"args": [], "log": str(tmp_path / "engine.log")}))
+    env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path), "STRATA_DIR": str(strata),
+           "STRATA_CONFIG": str(config), "RIG_DIR": str(tmp_path / "rig")}
+    result = subprocess.run(["bash", str(RIG / "start-strata.sh")], capture_output=True, text=True, env=env,
+                            timeout=60)
+    assert (result.returncode == 1 and "Auf der GPU rechnet schon ein Prozess" in result.stderr) == refused
+    assert ("server-gestartet" in result.stdout) == (not refused)
