@@ -161,3 +161,38 @@ def test_a_dotted_mention_without_a_fit_is_retried_with_its_suffixes(tmp_path):
     # A file::name mention keeps its rule.
     assert find_anchors('  File "/x/pandas/core/frame.py", line 2, in merge\n', g) == [
         "pandas/core/frame.py::DataFrame.merge"]
+
+def test_a_traceback_line_picks_one_of_several_functions_of_that_name(tmp_path):
+    # Same-named methods in one file: the frame's line number names the one the traceback ran through.
+    g = graph_of(tmp_path, {"pkg/layouts.py": "class HBox:\n    def check(self):\n        pass\n\n"
+                                               "class VBox:\n    def check(self):\n        pass\n"})
+    frame = '  File "C:\\py\\site-packages\\pkg\\layouts.py", line {}, in check\n'
+    assert find_anchors(frame.format(7), g) == ["pkg/layouts.py::VBox.check"]
+    assert find_anchors(frame.format(2), g) == ["pkg/layouts.py::HBox.check"]
+    assert find_anchors(frame.format(4), g) == []  # a line in neither: still ambiguous
+    # two frames of the same file and name with different lines are two mentions
+    assert find_anchors(frame.format(2) + frame.format(7), g) == ["pkg/layouts.py::HBox.check",
+                                                                  "pkg/layouts.py::VBox.check"]
+
+
+def test_python_builtins_named_in_an_issue_are_no_anchors(tmp_path):
+    # print(i) in a reproducer is Python's print, not a stub of that name in the repo.
+    g = graph_of(tmp_path, {"pkg/fixtures/ir.py": "def print(*args):\n    pass\n\ndef helper():\n    pass\n"})
+    assert find_anchors("for i in x:\n    print(i)\n`len` too, then helper()", g) == ["pkg/fixtures/ir.py::helper"]
+
+
+def test_module_paths_and_the_issues_own_import_aliases(tmp_path):
+    g = graph_of(tmp_path, {
+        "dask/array/routines.py": "def squeeze(a):\n    pass\n\ndef array(x):\n    pass\n",
+        "dask/array/core.py": "def graph_from_arraylike(a):\n    pass\n\nclass Array:\n    def squeeze(self):\n"
+                              "        pass\n",
+        "dask/dataframe/core.py": "def squeeze(df):\n    pass\n"})
+    # import ... as: da.squeeze is dask.array.squeeze, a module-level function somewhere below dask/array/
+    assert find_anchors("import dask.array as da\nda.squeeze(x) is wrong", g) == ["dask/array/routines.py::squeeze"]
+    # a module path given by its last parts, without an import
+    assert find_anchors("I changed `da.core.graph_from_arraylike`.", g) == ["dask/array/core.py::graph_from_arraylike"]
+    # an alias of a package outside the repo names nothing in it, and without an import np is no module of the repo
+    assert find_anchors("import numpy as np\nnp.squeeze(x)", g) == []
+    assert find_anchors("np.squeeze(x) and np.array(x)", g) == []
+    # an instance stays without anchor: df is no module
+    assert find_anchors("df.squeeze()", g) == []

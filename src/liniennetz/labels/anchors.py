@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import re
 from collections import deque
 from collections.abc import Callable
@@ -10,11 +11,16 @@ from functools import partial
 from liniennetz.config import HARD_MIN_DISTANCE
 from liniennetz.graph.model import CodeGraph
 
-FRAME = r'File "(?P<file>[^"]+)", line \d+, in (?P<func>[A-Za-z_]\w*)'   # -> f"{file}::{func}"
+FRAME = r'File "(?P<file>[^"]+)", line (?P<line>\d+), in (?P<func>[A-Za-z_]\w*)'   # -> f"{file}::{func}"
 TICK = r'`(?P<tick>[A-Za-z_][\w.]*)(?:\([^`]*\))?`'                      # -> tick
 CALL = r'\b(?P<call>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\('                  # -> call
 DOTTED = r'\b(?P<dotted>[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)+)\b'               # -> dotted
 _MENTION = re.compile("|".join((FRAME, TICK, CALL, DOTTED)))
+# "import dask.array as da" and "from pandas import io as pio" in the issue's own code
+_IMPORT_AS = re.compile(r'^[ \t]*(?:>>>[ \t]*)?(?:from[ \t]+(?P<pkg>[\w.]+)[ \t]+import[ \t]+(?P<name>\w+)'
+                        r'|import[ \t]+(?P<module>[\w.]+))[ \t]+as[ \t]+(?P<alias>\w+)', re.M)
+_IMPORT_LINE = re.compile(r'^[ \t]*(?:>>>[ \t]*)?(?:import|from)[ \t]+[\w.]+.*$', re.M)
+_BUILTINS = frozenset(dir(builtins))
 
 
 def extract_mentions(text: str) -> list[str]:
@@ -33,15 +39,73 @@ def find_anchors(text: str, graph: CodeGraph) -> list[str]:
     fits none or several is retried with its suffixes of at least two parts, longest first (Ruling 31):
     the first suffix that fits exactly one gives the anchor. So pandas.DataFrame.merge finds
     DataFrame.merge, while df.merge and np.array find nothing.
+
+    After the hand check of 20 dev labels (runbook section 4): a traceback frame that fits several
+    functions takes the one whose lines hold the frame's line; a bare name of a Python builtin
+    (print, len) names no function of the repo; a dotted mention starts with the issue's own import
+    aliases expanded (an alias of a package outside the repo names nothing in it) and, without a fit,
+    is read as module path plus module-level name (_by_module_path).
     """
-    anchors: list[str] = []
-    for mention in extract_mentions(text):
-        for name in _tries(mention):
-            fitting = [i for i in _candidates(name, graph) if not graph.nodes[i].is_test]
-            if len(fitting) == 1:
-                anchors.append(fitting[0])
-                break
+    # text order without repeats; a frame counts once per line, so two frames of one name stay two mentions
+    mentions = dict.fromkeys((_mention(m), m["line"]) for m in _MENTION.finditer(_IMPORT_LINE.sub("", text)))
+    aliases = _aliases(text)
+    anchors = [a for mention, line in mentions if (a := _anchor(mention, line, aliases, graph))]
     return list(dict.fromkeys(anchors))
+
+
+def _anchor(mention: str, line: str | None, aliases: dict[str, str], graph: CodeGraph) -> str | None:
+    if mention in _BUILTINS:
+        return None
+    if "::" not in mention:
+        head, dot, rest = mention.partition(".")
+        if dot and head in aliases:
+            mention = f"{aliases[head]}.{rest}"
+            if mention.partition(".")[0] not in _roots(graph):
+                return None  # np.squeeze after "import numpy as np"
+    for name in _tries(mention):
+        fitting = [i for i in _candidates(name, graph) if not graph.nodes[i].is_test]
+        if len(fitting) > 1 and line is not None:
+            fitting = [i for i in fitting if graph.nodes[i].start_line <= int(line) <= graph.nodes[i].end_line]
+        if len(fitting) == 1:
+            return fitting[0]
+    return _by_module_path(mention, graph) if "." in mention and "::" not in mention else None
+
+
+def _aliases(text: str) -> dict[str, str]:
+    return {m["alias"]: m["module"] or f"{m['pkg']}.{m['name']}" for m in _IMPORT_AS.finditer(text)}
+
+
+def _roots(graph: CodeGraph) -> set[str]:
+    """Top-level packages and modules of the repo, as an import names them."""
+    return {_module_parts(node.path)[0] for node in graph.nodes.values()}
+
+
+def _module_parts(path: str) -> list[str]:
+    parts = path.removeprefix("src/").removesuffix(".py").split("/")
+    return parts[:-1] if parts[-1] == "__init__" and len(parts) > 1 else parts
+
+
+def _by_module_path(mention: str, graph: CodeGraph) -> str | None:
+    """The one non-test module-level function that a dotted mention names as module path plus name.
+
+    The module path may be the module itself or a package above it (dask.array.squeeze lives in
+    dask/array/routines.py) and may lack leading parts (core.graph_from_arraylike), but always keeps
+    whole parts and at least one. The name after it must be the whole qualname. Longest module first.
+    """
+    parts = mention.split(".")
+    for end in range(len(parts) - 1, 0, -1):
+        qualname = ".".join(parts[end:])
+        for start in range(end):
+            module = parts[start:end]
+            fitting = [i for i in graph.by_name(qualname) if graph.nodes[i].qualname == qualname
+                       and not graph.nodes[i].is_test and _has_run(_module_parts(graph.nodes[i].path), module)]
+            if len(fitting) == 1:
+                return fitting[0]
+    return None
+
+
+def _has_run(parts: list[str], run: list[str]) -> bool:
+    return any(parts[k:k + len(run)] == run for k in range(len(parts) - len(run) + 1))
 
 
 def distance(graph: CodeGraph, anchors: list[str], fixes: set[str]) -> int | None:
