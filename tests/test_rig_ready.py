@@ -16,7 +16,6 @@ strata: deterministic mode ON (--deterministic / STRATA_DETERMINISTIC=1): every 
 strata verify: 10240 expert slots (100% VRAM resident: zero-doorbell graph)
 strata serve: window warm-up: ms per width 1:3 2:3 4:4 8:5, total 40 ms
 strata serve: 900 MiB of VRAM free with everything loaded
-strata: exact bit-plane LM head enabled (Q6_K, +60.0 MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)
 """
 SERVER_LINES = "[strata] drafting: DFlash2 alone (--draft dflash2, --draft-conf 0.35)\n"
 
@@ -173,10 +172,10 @@ def test_the_canary_goes_through_the_client_of_the_runs(strata, tmp_path):
 def test_start_lines_count_from_the_last_engine_start(strata, tmp_path):
     # Strata restarts its engine inside a request or on POST /load, and the engine log keeps growing; the offset stays
     # at the start of server.py. Start lines must come from the last start, bad lines count from the offset on.
-    restart = ENGINE_LINES.replace("exact bit-plane LM head enabled", "bit-plane LM head off")
+    restart = ENGINE_LINES.replace("window warm-up: ms per width", "window warm-up skipped")
     code, checks = ready.run_checks(url(strata), timeout=0, **logs(tmp_path, engine_after=ENGINE_LINES + restart))
     assert code == 0 and [c.name for c in checks if c.level == ready.WARN] == [
-        "engine-log: exact bit-plane LM head enabled"]
+        "engine-log: window warm-up: ms per width"]
     without_vram = "".join(line + "\n" for line in ENGINE_LINES.splitlines() if "VRAM free" not in line)
     code, checks = ready.run_checks(url(strata), timeout=0, **logs(tmp_path, engine_after=ENGINE_LINES + without_vram))
     assert [c.name for c in checks if c.level == ready.WARN] == ["engine-log: freies VRAM"]
@@ -184,6 +183,10 @@ def test_start_lines_count_from_the_last_engine_start(strata, tmp_path):
     code, checks = ready.run_checks(url(strata), timeout=0,
                                     **logs(tmp_path, engine_after=ENGINE_LINES + clamped + ENGINE_LINES))
     assert code == 1 and failed(checks) == ["engine-log: kein 'is clamped to'"]
+    # the bit-plane head is opt-in; switched on, the decoding would differ from the measured setup
+    bitplane = "strata: exact bit-plane LM head enabled (Q6_K, +60.0 MiB VRAM; STRATA_VHEAD_BITPLANE=0 disables)\n"
+    code, checks = ready.run_checks(url(strata), timeout=0, **logs(tmp_path, engine_after=ENGINE_LINES + bitplane))
+    assert code == 1 and failed(checks) == ["engine-log: kein 'exact bit-plane LM head enabled'"]
 
 
 def test_llama_server_gets_only_the_generic_checks(tmp_path):

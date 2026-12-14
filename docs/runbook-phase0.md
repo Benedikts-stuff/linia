@@ -223,7 +223,6 @@ Erwartet: jede Zeile `[OK  ]` und am Ende `BEREIT`. Die Prüfung wartet bis zu 3
    - „deterministic mode ON"
    - „100% VRAM resident"
    - das Aufwärmen der Fenstergrößen
-   - der exakte Bit-Plane-LM-Kopf
    - mindestens 256 MiB freies VRAM
 
    Keine dieser Zeilen darf seit dem Start von `server.py` erscheinen:
@@ -232,6 +231,8 @@ Erwartet: jede Zeile `[OK  ]` und am Ende `BEREIT`. Die Prüfung wartet bis zu 3
    - „was not locked in RAM"
    - „SSD tier in"
    - ein Neustart ohne Drafter oder mit MTP
+   - „exact bit-plane LM head enabled": Der Bit-Plane-Kopf ist in Strata opt-in (`STRATA_VHEAD_BITPLANE=1`);
+     gemessen wird wie in `qwen4-strata` mit dem nativen Q6_K-Kopf
 4. **Server-Log seit dem Start von `server.py`:** „[strata] drafting: DFlash2 alone" steht drin. Gespeicherte
    Tuning- oder Chat-Einstellungen wurden nicht angewandt.
 
@@ -780,8 +781,7 @@ rig/night.sh --split test --condition all
 3. Dann lädt die Schleife die Engine neu (`POST /load`). Läuft `server.py` nicht mehr, startet sie es neu
    (`rig/start-strata.sh --background`).
 4. Danach prüft sie erneut, wieder streng, und setzt fort. `run` löscht unfertige Protokolle und wiederholt diese
-   Aufgaben. Fehlt nach dem Neustart etwa `deterministic mode ON` oder der exakte Bit-Plane-LM-Kopf (beides ändert
-   die Dekodierung), ist das eine Warnung, und die Schleife hält an (Exit-Code 4; Ruling 48).
+   Aufgaben. Fehlt nach dem Neustart etwa `deterministic mode ON` (das ändert die Dekodierung), ist das eine Warnung, und die Schleife hält an (Exit-Code 4; Ruling 48).
 5. **Eine Aufgabe, die die Engine immer wieder umwirft (Ruling 68).** Hat eine Aufgabe unter einer Bedingung den
    Server dreimal zu Fall gebracht (`engine_error_outages: 3` aus dem Freeze), läuft sie beim nächsten Start nicht
    mehr: `run` schreibt ihr Protokoll mit Status `engine_error`, das als Fehltreffer zählt, und macht weiter. Die
@@ -979,7 +979,7 @@ git add docs/g0-memo.md && git commit -m "G0-Memo"
 | `[FAIL] kanarienvogel: Anfrage gescheitert: <Typ>: …` (Exit-Code 1) | die Anfrage scheiterte anders, etwa mit HTTP 400 oder 500 | Server-Log und Engine-Log lesen; Engine neu laden und prüfen (Abschnitt 2) |
 | 400 mit Engine-Meldung mitten im Lauf | Engine-Fehler kurz vor dem Ende des Prozesses | `run` erkennt den Neustart am Ende der Aufgabe (Engine-Zähler) und wiederholt sie |
 | `run` endet mit Exit-Code 2 ohne die Zeile `Serverausfall:` | Tippfehler in den Optionen (argparse nutzt auch Exit-Code 2) | Befehl prüfen; `rig/night.sh` hält in diesem Fall an |
-| `rig/night.sh` hält mit `Server nicht bereit` oder `Bereitschaftsprüfung nach dem Neustart gescheitert` an (Exit-Code 4) | eine Zeile `[FAIL]`, oder, da die Schleife streng prüft, `[WARN]` (Ruling 48) | die Zeile in `~/liniennetz-rig/logs/run-*.log` lesen; nach einem Neustart fehlt etwa `deterministic mode ON` oder der exakte LM-Kopf: Engine neu laden und prüfen (Abschnitt 2). Nur eine in Abschnitt 2 bewusst hingenommene Warnung: `STRICT=0 rig/night.sh …` |
+| `rig/night.sh` hält mit `Server nicht bereit` oder `Bereitschaftsprüfung nach dem Neustart gescheitert` an (Exit-Code 4) | eine Zeile `[FAIL]`, oder, da die Schleife streng prüft, `[WARN]` (Ruling 48) | die Zeile in `~/liniennetz-rig/logs/run-*.log` lesen; nach einem Neustart fehlt etwa `deterministic mode ON`: Engine neu laden und prüfen (Abschnitt 2). Nur eine in Abschnitt 2 bewusst hingenommene Warnung: `STRICT=0 rig/night.sh …` |
 | `rig/night.sh` hält mit `mehr als 3 Ausfälle ohne fertigen Lauf dazwischen` an (Exit-Code 3) | die Engine fällt immer wieder aus, ohne dass ein Lauf fertig wird | Engine-Log lesen; nach dem Freeze nichts an Strata ändern. Die Zeilen `Aufgabe …, Bedingung … (n. Ausfall)` unter `Serverausfall:` zeigen, ob es dieselbe Aufgabe ist: Sie läuft nach dem dritten Ausfall als `engine_error` (Abschnitt 9), also `rig/night.sh` mit denselben Optionen neu starten |
 | `rig/night.sh` endet sofort mit `night.sh läuft schon (Sperre …/night.lock)` (Exit-Code 64) | eine andere `night.sh` läuft, etwa in einem tmux-Fenster, das nach `tmux new` statt `tmux attach` verborgen blieb | `tmux ls`, `tmux attach`; nicht eine zweite starten (Ruling 69) |
 | `run` oder `check-determinism` verweigert mit `Ein anderer Prozess (PID …) läuft schon auf data/phase0/runs …` | ein anderer Lauf auf demselben Arbeitsverzeichnis, etwa `night.sh` oder ein `run --limit 50` | warten, bis er endet, oder ihn beenden (`kill <PID>`); nie zwei zugleich |

@@ -57,7 +57,6 @@ ENGINE_LOG_PRESENT = (
     ("deterministic mode ON", "STRATA_DETERMINISTIC=1 aus der Konfiguration kam nicht bei der Engine an"),
     ("(100% VRAM resident: zero-doorbell graph)", "nicht alle Experten liegen im VRAM"),
     ("window warm-up: ms per width", "das Aufwärmen der Fenstergrößen fehlt"),
-    ("exact bit-plane LM head enabled", "der exakte Bit-Plane-LM-Kopf ist aus (zu wenig freies VRAM beim Laden?)"),
 )
 ENGINE_LOG_ABSENT = (
     ("is clamped to", "Build mit 16 Zeilen pro Fenster: --lookup-max-t wurde gekappt"),
@@ -66,6 +65,8 @@ ENGINE_LOG_ABSENT = (
     ("SSD tier in", "die SSD-Stufe des Gesprächs-Caches ist an"),
     ("starting it again without a drafter", "Neustart ohne Drafter nach einem gescheiterten Start"),
     ("starting it again with the MTP", "Neustart mit MTP nach einem gescheiterten Start"),
+    # opt-in (STRATA_VHEAD_BITPLANE=1, vhead_bitplane.cu); gemessen wird mit dem nativen Kopf wie in qwen4-strata
+    ("exact bit-plane LM head enabled", "der Bit-Plane-LM-Kopf ist an (STRATA_VHEAD_BITPLANE gesetzt?)"),
 )
 # Server log: what server.py prints to its own stdout.
 SERVER_LOG_PRESENT = (
