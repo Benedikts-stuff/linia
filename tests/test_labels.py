@@ -196,3 +196,71 @@ def test_module_paths_and_the_issues_own_import_aliases(tmp_path):
     assert find_anchors("np.squeeze(x) and np.array(x)", g) == []
     # an instance stays without anchor: df is no module
     assert find_anchors("df.squeeze()", g) == []
+
+
+def test_a_frame_without_a_function_name_names_the_function_holding_its_line(tmp_path):
+    # Second hand check: a TorchScript frame has no ", in name" (MONAI-5486).
+    g = graph_of(tmp_path, {"pkg/net.py": "class Net:\n    def forward(self, x):\n        def inner(y):\n"
+                                          "            return y\n        return inner(x)\n\nVALUE = 1\n"})
+    torchscript = 'Unknown type name \'dict\':\n  File "/venv/site-packages/pkg/net.py", line 5\n        return inner(x)\n'
+    assert find_anchors(torchscript, g) == ["pkg/net.py::Net.forward"]
+    assert find_anchors('  File "/v/pkg/net.py", line 7\n  File "/v/other.py", line 2\n', g) == []  # module code
+    # A frame whose function is no node names nothing, nor does <lambda>: the issue's version may number its lines
+    # differently (mypy-9663, hydra-1404 on the RIG).
+    assert find_anchors('  File "/v/pkg/net.py", line 4, in inner\n    return y\n', g) == []
+    assert find_anchors('  File "/v/pkg/net.py", line 3, in <lambda>\n', g) == []
+    assert extract_mentions('File "a.py", line 12\n') == ["a.py::"]
+
+
+def test_the_source_line_below_a_frame_names_nothing(tmp_path):
+    # modin-6267: "result = func(...)" below a frame is the frame's code; func and factorize there are no mentions.
+    g = graph_of(tmp_path, {"pkg/ops.py": "def func(df):\n    pass\n\ndef factorize(v):\n    pass\n\n"
+                                          "def deploy(f):\n    return f(1)\n"})
+    tb = ('Traceback (most recent call last):\n  File "/v/pkg/ops.py", line 8, in deploy\n    result = func(df)\n'
+          '  File "/v/pandas/core/categorical.py", line 441, in __init__\n    codes = factorize(values)\n'
+          'ValueError: bad\nCalling factorize(x) fails too.')
+    assert find_anchors(tb, g) == ["pkg/ops.py::deploy", "pkg/ops.py::factorize"]
+
+
+def test_names_from_the_issues_from_imports_and_the_usual_aliases(tmp_path):
+    g = graph_of(tmp_path, {
+        "pydantic/alias_generators.py": "def to_camel(s):\n    pass\n",
+        "pydantic/v1/utils.py": "def to_camel(s):\n    pass\n\ndef define(c):\n    pass\n",
+        "dask/array/core.py": "def from_array(x):\n    pass\n",
+        "dask/dataframe/io/io.py": "def from_array(x):\n    pass\n"})
+    # pydantic-8316: two to_camel; the issue's own import says which
+    assert find_anchors("`to_camel` breaks", g) == []
+    assert find_anchors("from pydantic.alias_generators import to_camel, to_snake\nto_camel('a_b')", g) == [
+        "pydantic/alias_generators.py::to_camel"]
+    assert find_anchors("```python\r\nfrom pydantic.alias_generators import to_camel\r\n```\r\n`to_camel`", g) == [
+        "pydantic/alias_generators.py::to_camel"]  # Windows line ends, as in the issue
+    # a name imported from outside the repo names nothing in it
+    assert find_anchors("from attrs import define\n@define\nclass A: ...\ndefine(A)", g) == []
+    # dask-8903: da.from_array without "import dask.array as da"; the issue's own alias still comes first
+    assert find_anchors("`da.from_array` ignores getter", g) == ["dask/array/core.py::from_array"]
+    assert find_anchors("dd.from_array(x)", g) == ["dask/dataframe/io/io.py::from_array"]
+    assert find_anchors("import dask.dataframe as da\nda.from_array(x)", g) == ["dask/dataframe/io/io.py::from_array"]
+    # pd and np are no package of this repo: no alias, so pd.x is read as written
+    assert find_anchors("pd.to_camel(x)", g) == []
+
+
+def test_a_module_path_may_end_in_a_method_if_no_function_fits(tmp_path):
+    # modin-6370: `groupby.size()` is DataFrameGroupBy.size of modin/pandas/groupby.py.
+    g = graph_of(tmp_path, {
+        "modin/pandas/groupby.py": "class DataFrameGroupBy:\n    def size(self):\n        pass\n",
+        "modin/pandas/series.py": "class Series:\n    def size(self):\n        pass\n",
+        "modin/core/ops.py": "def size(x):\n    pass\n\nclass Op:\n    def size(self):\n        pass\n"})
+    assert find_anchors("the high-level `groupby.size()` implementation", g) == [
+        "modin/pandas/groupby.py::DataFrameGroupBy.size"]
+    assert find_anchors("calls groupby.size(x)", g) == ["modin/pandas/groupby.py::DataFrameGroupBy.size"]
+    # only a call: `version.minor` in pandas-56167 is a field name, not Version.minor; and the module path must end
+    # at the file: pd.DataFrame (modin.pandas) is no method of modin/pandas/io.py
+    assert find_anchors("a name like `groupby.size` or groupby.size", g) == []
+    assert find_anchors("x = pandas.size(1)", g) == []
+    # a module-level function never gets a second chance this way (conan-10408: files.patch() fits two)
+    g2 = graph_of(tmp_path / "c", {"conan/tools/files/patches.py": "def patch(x):\n    pass\n",
+                                   "conans/client/tools/files.py": "def patch(x):\n    pass\n"})
+    assert find_anchors("files.patch(self)", g2) == []
+    # a module-level function still comes first, and two methods in one module fit none
+    assert find_anchors("ops.size(x)", g) == ["modin/core/ops.py::size"]
+    assert find_anchors("pandas.size(x)", g) == []
