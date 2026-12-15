@@ -27,7 +27,9 @@ def canonicalize(raw: str, repo_root: str, graph: CodeGraph, station_map: Statio
     is unreadable. The label form "qualname[pfad]" reads as pfad::qualname, and a trailing "()" goes. Then the
     prefixes repo_root + "/", /, ./, a/ and b/ go. Path and name are split at ::, else at the last :. Without a
     path the name must match exactly one node of graph.by_name. With a path the id must exist, or the file must
-    hold exactly one node with the same last name part, as for a method given without its class.
+    hold exactly one node with the same last name part, as for a method given without its class; else the longest
+    dotted prefix of the name that is a node counts: a nested function names the node around it, as the labels count
+    a change in it, and so does any other dotted tail such as an attribute (Ruling 79).
     """
     text = _squeeze(_without(_STATION_PREFIX, _without(_LIST_MARKER, raw.replace("`", "").strip())))
     if (station := _BARE_STATION.fullmatch(text)) and station_map is not None:
@@ -42,7 +44,11 @@ def canonicalize(raw: str, repo_root: str, graph: CodeGraph, station_map: Statio
         return _single(graph.by_name(name))
     if (nid := node_id(path, name)) in graph.nodes:
         return nid
-    return _single([i for i in graph.by_name(name.rpartition(".")[2]) if graph.nodes[i].path == path])
+    if nid := _single([i for i in graph.by_name(name.rpartition(".")[2]) if graph.nodes[i].path == path]):
+        return nid
+    parts = name.split(".")
+    around = (node_id(path, ".".join(parts[:n])) for n in range(len(parts) - 1, 0, -1))
+    return next((nid for nid in around if nid in graph.nodes), None)
 
 
 def canonical_list(raws: list[str], repo_root: str, graph: CodeGraph, limit: int = MAX_ANSWER_FUNCTIONS,

@@ -574,7 +574,7 @@ Nach einer Änderung am Kartenformat werden die Karten darum neu gebaut (Abschni
      Straßennetz der Aufgabe, ihrem Checkout unter `--cache` und der Karte, die der Lauf sah). Eine deutliche Zahl in
      einer Kartenbedingung heißt: Prompt oder Antwortformat im Piloten prüfen (zählt als Format-Änderung).
 
-   **Was die Läufe lesen und zeigen** (Rulings 59–61; in allen Bedingungen gleich):
+   **Was die Läufe lesen und zeigen** (Rulings 59–61, 77–79; in allen Bedingungen gleich):
    - Als Treffer zählen auch die Formen der Karte: `S3 Klasse.methode [pfad]`, `◉S1 name [pfad]`, `name [pfad]`,
      `S3 pfad::Klasse.methode`, ein angehängtes `()`, Listenzeichen `1.`, `-` und `*` und ein führendes `/`. Eine
      bloße Stations-ID (`S3`, `◉S3`) liest der Bericht in Kartenbedingungen über die Karte, die der Lauf sah; in K0
@@ -585,6 +585,12 @@ Nach einer Änderung am Kartenformat werden die Karten darum neu gebaut (Abschni
      abgeschnitten, lautet die letzte Zeile `… und N weitere Treffer; genauer suchen.`
    - `oeffne`, `station` und `springe` kürzen jede Zeile nach 500 Zeichen (`…[gekürzt]`); `springe` nennt die Funde
      von Jedi nach Pfad und Zeile sortiert.
+   - `suche` nimmt auch einen Text über mehrere Zeilen wörtlich; jede Zeile eines Treffers steht dann als eigene
+     Zeile `datei:zeile:text` da, und `N weitere Treffer` zählt Zeilen. In Dateien mit CRLF findet ein Text über
+     mehrere Zeilen nichts (Ruling 78).
+   - Eine verschachtelte Funktion `pfad::Klasse.methode.innen` zählt als die Funktion um sie herum
+     (`pfad::Klasse.methode`), so wie die Labels eine Änderung in ihr zählen; ebenso jeder andere Punkt-Anhang
+     hinter einem Knoten, etwa `pfad::f.cache_clear` (Ruling 79).
    - Im Textprotokoll (`--tool-protocol text`) gilt auch `{"name": …, "arguments": {…}}` als Werkzeugaufruf.
    - Wiederholt eine Antwort genau die Aufrufe der vorigen, folgt ein Hinweis mit den übrigen Schritten; vor dem
      letzten Schritt fordert ein Hinweis `antworte`, und dieser Aufruf nennt `antworte` als `tool_choice` (Ruling 77).

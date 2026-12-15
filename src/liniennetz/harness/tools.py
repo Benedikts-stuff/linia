@@ -167,7 +167,8 @@ class Toolbox:
 
     def _ripgrep(self, rg: str, text: str, glob: str) -> subprocess.CompletedProcess[bytes]:
         """ripgrep's search for text in the repo files that glob selects; ToolError after _SEARCH_TIMEOUT."""
-        command = [rg, *_RG_OPTIONS, "--glob", glob, "--", text, "."]
+        multiline = ["--multiline"] if "\n" in text else []  # a line break is part of the literal (Ruling 78)
+        command = [rg, *_RG_OPTIONS, *multiline, "--glob", glob, "--", text, "."]
         try:
             return subprocess.run(command, cwd=self._root, stdin=subprocess.DEVNULL, capture_output=True,
                                   timeout=_SEARCH_TIMEOUT)

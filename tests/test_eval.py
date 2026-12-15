@@ -118,6 +118,15 @@ def test_canonicalize_needs_a_unique_node():
     assert canonicalize("n.py::run", ROOT, g) == "n.py::run"
     assert canonicalize("m.py::stop", ROOT, g) == canonicalize("stop", ROOT, g) == "m.py::A.stop"
 
+def test_canonicalize_reads_a_nested_function_as_the_node_around_it():
+    # Ruling 79: nested functions are no nodes; the labels count a change in one for the function around it.
+    g = graph_of("m.py::A.run", "m.py::f", "m.py::B.go.inner")
+    assert canonicalize("m.py::A.run.helper", ROOT, g) == "m.py::A.run"
+    assert canonicalize("m.py::f.inner.deeper", ROOT, g) == "m.py::f"
+    assert canonicalize("m.py::B.go.inner.deeper", ROOT, g) == "m.py::B.go.inner"  # the innermost node
+    assert canonicalize("m.py::A.helper", ROOT, g) is None  # a class is no node
+    assert canonicalize("n.py::f.inner", ROOT, g) is None
+
 def test_canonical_list_cuts_after_dropping_repeats_and_unreadable_entries():
     g = graph_of(*(f"m.py::f{i}" for i in range(12)))
     raws = ["f0", "m.py::f0", "kaputt", ""] + [f"m.py::f{i}" for i in range(1, 12)]

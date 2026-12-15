@@ -263,10 +263,22 @@ def test_suche_ignores_the_ripgrep_config_of_the_user(tmp_path, monkeypatch):
     box = plain_box(tmp_path / "repo", {"m.py": "treffer 1\ntreffer 2\n"})
     assert suche(box, "treffer") == ("./m.py:1:treffer 1\n./m.py:2:treffer 2", False)
 
+def test_suche_passes_the_first_line_of_an_error_of_ripgrep_on(tmp_path, monkeypatch):
+    box = plain_box(tmp_path / "repo", {"m.py": "x = 1\n"})
+    fake_rg = tmp_path / "bin" / "rg"
+    fake_rg.parent.mkdir()
+    fake_rg.write_text("#!/bin/sh\nprintf 'rg: kaputt\\nhint: mehr dazu\\n' >&2\nexit 2\n")
+    fake_rg.chmod(0o755)
+    monkeypatch.setenv("PATH", str(fake_rg.parent))
+    assert suche(box, "x") == ("Fehler: rg: kaputt", False)
+
 @needs_rg
-def test_suche_passes_an_error_of_ripgrep_on(tmp_path):
-    out, final = suche(plain_box(tmp_path, {"m.py": "a\nb\n"}), "a\nb")  # rg allows no line break
-    assert out.startswith("Fehler: rg: ") and not final
+def test_suche_finds_a_text_over_several_lines_word_for_word(tmp_path):
+    # Ruling 78: a line break belongs to the literal text, as the schema promises; ripgrep needs --multiline for it.
+    box = plain_box(tmp_path, {"m.py": "def f(a,\n      b):\n    pass\n", "n.py": "a.b\naxb\n"})
+    assert suche(box, "f(a,\n      b)") == ("./m.py:1:def f(a,\n./m.py:2:      b):", False)
+    assert suche(box, "f(a,\nb)") == ("Keine Treffer.", False)
+    assert suche(box, "a.b") == ("./n.py:1:a.b", False)  # still no regex
 
 def test_suche_reports_a_timeout_and_a_missing_ripgrep(tmp_path, monkeypatch):
     box = plain_box(tmp_path / "repo", {"m.py": "x = 1\n"})
