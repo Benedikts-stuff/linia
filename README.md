@@ -1,24 +1,25 @@
 # Liniennetz
 
-**Hilft eine Codekarte im Stil eines U-Bahn-Plans einem KI-Coding-Agenten, die richtige Stelle im Code zu finden?**
-Ein Coding-Agent ist ein Sprachmodell, das selbständig in mehreren Schritten Code durchsucht, Dateien öffnet und
-Änderungen vorschlägt. Dieses Repo enthält den Versuch, der die Frage vor dem eigentlichen Projekt klären sollte.
+**Does a subway-style map of a codebase help an AI coding agent find the right place in the code?**
+A coding agent is a language model that searches code, opens files and proposes changes on its own, over many steps.
+This repository contains the experiment that was meant to answer that question before building the actual project.
 
-Die Antwort war **nein**. Selbst eine Karte, die mit Wissen über die echten Bugfixes eines Repos gebaut ist, hilft
-dem getesteten Modell nicht messbar. Mit ihr bekommt es die richtigen Funktionen genauso oft zu sehen wie mit einer
-gewöhnlichen Karte und lässt sie genauso oft liegen. Darum ist das Projekt beendet.
+The answer was **no**. Even a map built with knowledge of a repository's real bug fixes does not measurably help the
+model we tested. With it, the model sees the right functions just as often as with an ordinary map, and passes over
+them just as often. The project has therefore been stopped.
 
-## Die Idee
+*Liniennetz* is German for a transit network map. The detailed documents in `docs/` are in German.
 
-Bevor ein Agent einen Fehler beheben kann, muss er herausfinden, *welche* Funktionen er ändern muss. In großen
-Repositorys wie pandas oder mypy mit Tausenden von Funktionen ist das oft der schwierigste Teil, und der Agent sucht
-viele Schritte lang per Textsuche.
+## The idea
 
-Liniennetz sollte ihm eine Übersicht mitgeben, so wie ein U-Bahn-Plan eine Stadt vereinfacht. **Stationen** sind
-ausgewählte Funktionen. **Linien** sind Aufrufketten: `S2 > S3` heißt, S2 ruft S3 auf, direkt oder über andere
-Funktionen. Eine **Umsteigestation** (◉) liegt auf mehreren Linien, **Einzelstationen** auf keiner. Die Karte steht
-im Prompt, und der Agent kann jede Station mit einem Werkzeug ansehen: Code, Aufrufer, Aufgerufene. Ein Ausschnitt aus
-einer echten Karte für pydantic:
+Before an agent can fix a bug, it has to figure out *which* functions to change. In large repositories such as pandas
+or mypy, with thousands of functions, this is often the hardest part, and the agent spends many steps on text search.
+
+Liniennetz was meant to give it an overview, the way a subway map simplifies a city. **Stations** are selected
+functions. **Lines** are call chains: `S2 > S3` means S2 calls S3, directly or through other functions. An
+**interchange station** (◉) lies on several lines; **single stations** (*Einzelstationen*) lie on none. The map is part
+of the prompt, and the agent can inspect any station with a tool: its code, callers and callees. An excerpt from a real
+map for pydantic (the map itself is in German, as the model saw it):
 
 ```text
 Karte: 39 Stationen, 6 Linien (◉ = Umsteigestation)
@@ -28,99 +29,96 @@ L5: S37 GenerateJsonSchema.model_schema [pydantic/json_schema.py] > ◉S36 Gener
 Einzelstationen: S1 Field [pydantic/fields.py], S9 collect_model_fields [pydantic/_internal/_fields.py], …
 ```
 
-Welche Funktionen Stationen werden, ist der Kern: Geplant war, ein kleines Modell zu trainieren, das diese Auswahl
-aus echten Bugfixes lernt. Vorher sollte ein günstiger Test klären, ob sich das lohnt: Hilft eine Karte, die direkt
-aus den echten Lösungen anderer Issues desselben Repos gebaut ist? Mehr könnte ein Modell, das aus solchen Lösungen
-lernt, kaum erreichen. Hilft schon sie nicht, lohnt sich das Training nicht. Das ist Phase 0, und nur sie wurde
-umgesetzt.
+Which functions become stations is the core question. The plan was to train a small model that learns this selection
+from real bug fixes. Before that, a cheap test was meant to show whether this was worth doing: does a map built directly from the
+real solutions of other issues in the same repository help? A model that learns from such solutions could hardly do
+better. If even this map does not help, training is not worth it. That test is Phase 0, and it is the only part that
+was built.
 
-## Der Test
+## The test
 
-- **Aufgaben:** 560 echte GitHub-Issues aus dem Datensatz [SWE-Gym](https://arxiv.org/abs/2412.21139), der Issues
-  zusammen mit dem Fix enthält, der sie gelöst hat. Sie stammen aus 11 Python-Projekten (pandas, mypy, pydantic, dask,
-  modin, moto, MONAI, dvc, conan, bokeh, hydra). Zu jedem Issue ist also bekannt, welche Funktionen geändert wurden.
-- **Agent:** das Sprachmodell Qwen4-35B-A3B, lokal auf einer GPU und deterministisch (gleiche Eingabe, gleiche
-  Antwort). Er hat höchstens 30 Schritte und fünf Werkzeuge, ohne Karte vier: Text suchen, Datei öffnen, zur
-  Definition springen, Station ansehen und die Antwort abgeben, eine Rangliste von bis zu 10 Funktionen.
-- **Maß:** Acc@5, der Anteil der Issues, bei denen *alle* tatsächlich geänderten Funktionen unter den ersten fünf
-  Antworten stehen.
-- **Bedingungen:** derselbe Agent mit verschiedenen Karten im Prompt. Alle Karten haben dasselbe Format und höchstens
-  3.000 Tokens. Sie unterscheiden sich nur darin, welche Funktionen Stationen sind.
+- **Tasks:** 560 real GitHub issues from the [SWE-Gym](https://arxiv.org/abs/2412.21139) dataset, which pairs issues
+  with the fix that resolved them. They come from 11 Python projects (pandas, mypy, pydantic, dask, modin, moto, MONAI,
+  dvc, conan, bokeh, hydra), so for every issue we know which functions were changed.
+- **Agent:** the language model Qwen4-35B-A3B, running locally on one GPU and deterministic (same input, same output).
+  It gets at most 30 steps and five tools, four without a map: search text, open a file, jump to a definition, inspect
+  a station, and submit the answer, a ranked list of up to 10 functions.
+- **Metric:** Acc@5, the share of issues where *all* functions that were actually changed appear among the top five
+  answers.
+- **Conditions:** the same agent with different maps in the prompt. All maps use the same format and at most 3,000
+  tokens. They differ only in which functions are stations.
 
-| Bedingung | Welche Funktionen Stationen sind |
+| Condition | Which functions are stations |
 | --- | --- |
-| K0 | keine Karte |
-| K1 | die wichtigsten Funktionen nach der Repo-Map von [Aider](https://aider.chat), einem verbreiteten Open-Source-Coding-Werkzeug. Das ist der Vergleichsmaßstab |
-| K3 | vom Sprachmodell selbst gewählt, aus Kurzzusammenfassungen aller Dateien und ohne das Issue zu kennen |
-| K4 | die **Ideal-Karte**: die Funktionen, über die die Lösungswege der *anderen* Issues desselben Repos am häufigsten laufen. Ein Lösungsweg führt von der im Issue genannten Funktion zur geänderten. Issues, die eine geänderte Funktion mit dem aktuellen teilen, zählen nicht mit. Die Karte nutzt also Wissen, das kein echtes Werkzeug hätte. Die Lösung des aktuellen Issues zeigt sie nur, wenn sie zufällig auf einem fremden Weg liegt (bei 27 von 560 Issues) |
-| K4s | wie K4, aber die Funktionen des aktuellen Fixes dürfen nie Station sein |
+| K0 | no map |
+| K1 | the most important functions according to the repo map of [Aider](https://aider.chat), a widely used open-source coding tool. This is the baseline |
+| K3 | chosen by the language model itself, from short summaries of all files and without knowing the issue |
+| K4 | the **ideal map**: the functions that the solution paths of the *other* issues in the same repository pass through most often. A solution path leads from the function named in the issue to the changed one. Issues that share a changed function with the current one are left out. So the map uses knowledge no real tool would have. It shows the solution of the current issue only if that happens to lie on another issue's path (in 27 of 560 issues) |
+| K4s | like K4, but the functions of the current fix are never allowed to be stations |
 
-K0 und K4s liefen aus Zeitgründen nur auf 150 bzw. 280 der 560 Issues. Verglichen werden sie deshalb nur auf
-denselben Issues. Die Nummern folgen dem Gesamtplan; K2 (der ganze Aufrufgraph) war erst für später vorgesehen.
+K0 and K4s ran on only 150 and 280 of the 560 issues, respectively, to save time, so any comparison with them uses only the issues they ran on. The
+numbering follows the overall project plan; K2 (the full call graph) was planned for a later phase.
 
-**Regel.** Sie wurde vorab festgelegt und mit Hashes eingefroren ([Vorregistrierung](data/phase0/preregistration.md)).
-Verglichen wird Acc@5 der Ideal-Karte K4 mit Aiders Karte K1 auf denselben Issues:
-- **weiter**, wenn K4 mindestens 7,5 Prozentpunkte vorn liegt. Mit abgesenkten Projektzielen reichen 4,5 Punkte oder
-  15 Punkte auf den schweren Fällen. In jedem Fall muss das gepaarte 90-%-Intervall ganz über 0 liegen und K4 auch vor
-  der LLM-Karte K3.
-- **stopp**, wenn K4 weniger als 2 Punkte vorn liegt und auf den schweren Fällen weniger als 10.
-- dazwischen: Nachmessung auf 150 weiteren Issues und eine neue Entscheidung; bleibt es unklar, gilt stopp.
+**Decision rule.** It was fixed in advance and frozen with hashes ([preregistration](data/phase0/preregistration.md),
+in German). It compares the Acc@5 of the ideal map K4 with Aider's map K1 on the same issues:
+- **continue** if K4 is at least 7.5 percentage points ahead. With lowered project goals, 4.5 points are enough, or
+  15 points on the hard cases. In every case the paired 90 % interval must lie entirely above 0, and K4 must also beat
+  the LLM map K3.
+- **stop** if K4 is less than 2 points ahead and less than 10 points ahead on the hard cases.
+- in between: measure again on 150 more issues and decide once more; if it is still unclear, stop.
 
-Schwer ist ein Issue, wenn es keine Funktion nennt, von der ein Aufrufweg zur geänderten führt, oder wenn dieser Weg
-mindestens drei Aufrufe lang ist. Das trifft auf 409 der 560 Issues zu.
+An issue counts as hard if it names no function with a call path to the changed one, or if that path is at least
+three calls long. This applies to 409 of the 560 issues.
 
-## Ergebnis: stopp (2026-12-15)
+## Result: stop (2026-12-15)
 
-| Bedingung | Issues | Acc@5 |
+| Condition | Issues | Acc@5 |
 | --- | ---: | ---: |
-| K0 ohne Karte | 150 | 52,7 % |
-| K1 Aider | 560 | 57,3 % |
-| K3 LLM-Karte | 560 | 59,8 % |
-| K4 Ideal-Karte | 560 | 57,7 % |
-| K4s strenge Ideal-Karte | 280 | 58,9 % |
+| K0 no map | 150 | 52.7 % |
+| K1 Aider | 560 | 57.3 % |
+| K3 LLM map | 560 | 59.8 % |
+| K4 ideal map | 560 | 57.7 % |
+| K4s strict ideal map | 280 | 58.9 % |
 
-- **Die Ideal-Karte bringt nichts Messbares, also greift die Stopp-Regel.** K4 liegt nur +0,36 Punkte vor Aiders
-  Karte (323 gegen 321 Treffer; Schwelle für stopp: unter 2), 90-%-Intervall [−1,96; 2,68]. Auf den schweren Fällen
-  liegt sie −0,98 Punkte zurück (Schwelle: unter 10). Vier unabhängige Nachrechnungen bestätigen die Zahlen; keine
-  andere Lesart der Antworten kippt das Urteil.
-- **Am besten schneidet die LLM-Karte ab, aber nicht signifikant.** K3 liegt +2,5 Punkte vor K1 (335 gegen 321,
-  McNemar p 0,12) und +2,1 vor K4 (p 0,17).
-- **Irgendeine Karte hilft etwas, ihr Inhalt kaum.** Auf den 150 Issues, auf denen auch K0 lief: ohne Karte 79
-  Treffer, Aider 88, LLM-Karte 85, Ideal-Karte 87. Auch das ist nicht signifikant (K1 gegen K0 p 0,064).
-- **Nähe zur Lösung wird nicht genutzt.** Bei 96 Issues liegen alle zu ändernden Funktionen höchstens zwei Aufrufe
-  von einer Station der Ideal-Karte entfernt, von Aiders Karte aber weiter. Trotzdem trifft das Modell dort mit der
-  Ideal-Karte 52-mal, mit Aiders Karte 54-mal. Die LLM-Karte zeigt 108 zu ändernde Funktionen sogar direkt als
-  Station. Mit ihr nennt das Modell 73 davon unter den ersten fünf, mit Aiders Karte, auf der sie meist fehlen, 71
-  (kleine Stichprobe).
-- **Die Karte ändert nicht, wie oft das Modell die richtigen Funktionen sieht und nennt.** Von allen zu ändernden
-  Funktionen bekommt es etwa jede fünfte nie zu sehen, weder in Suchergebnissen noch in geöffnetem Code. Ein weiteres
-  gutes Fünftel sieht es, nennt sie aber nicht unter den ersten fünf. Mit Aiders Karte und mit der Ideal-Karte ist
-  beides gleich. Die Ideal-Karte lenkt nur mehr Antworten auf ihre eigenen Stationen (15 % der Top-5-Einträge gegen
-  5 % bei Aider). Ein anderer Prompt, der die Stationen als Orientierungspunkte erklärt, half in einem kleinen Nachtest
-  auch nicht (K1 58 → 54, K4 60 → 58 von 100 Issues; Tag `dev-prompt-orientierung`).
+- **The ideal map brings no measurable gain, so the stop rule applies.** K4 is only +0.36 points ahead of Aider's map
+  (323 vs. 321 hits; stop threshold: below 2), 90 % interval [−1.96, 2.68]. On the hard cases it is 0.98 points behind
+  (threshold: below 10). Four independent recalculations confirm the numbers, and no other way of reading the answers
+  changes the verdict.
+- **The LLM map does best, but its lead is not significant.** K3 is +2.5 points ahead of K1 (335 vs. 321, McNemar p 0.12) and
+  +2.1 ahead of K4 (p 0.17).
+- **Having some map helps a little; its content hardly matters.** On the 150 issues where K0 also ran: no map 79 hits,
+  Aider 88, LLM map 85, ideal map 87. This is not significant either (K1 vs. K0 p 0.064).
+- **The model does not exploit proximity to the solution.** In 96 issues, all functions to change lie at most two calls away from a
+  station of the ideal map, but further from Aider's map. Still, the model gets 52 hits there with the ideal map and 54 with Aider's map. The LLM map even shows 108 functions to change directly as stations. With it, the model
+  names 73 of them in its top five; with Aider's map, where most of them are missing, it names 71 (small sample).
+- **The map does not change how often the model sees and names the right functions.** Of all functions that had to
+  change, the model never sees about one in five, either in search results or in opened code. It sees slightly more than another fifth but does not put them in its top five. Both are the same with Aider's map and with the ideal map. The ideal map
+  only draws more answers to its own stations (15 % of top-five entries vs. 5 % with Aider). A different prompt that
+  explains stations as landmarks did not help either in a small follow-up test (K1 58 → 54, K4 60 → 58 out of 100
+  issues; tag `dev-prompt-orientierung`).
 
-Damit entfällt das gelernte Kartenmodell. Ausführlich stehen die Ergebnisse im [G0-Memo](docs/g0-memo.md) (zwei
-Seiten), jeder Schritt in den [Arbeitsnotizen](docs/phase0-notizen.md).
+So the learned map model will not be built. The full results are in the [G0 memo](docs/g0-memo.md) (two pages) and
+every step in the [working notes](docs/phase0-notizen.md), both in German.
 
-## Was im Repo liegt
+## What is in this repository
 
-| Pfad | Inhalt |
+| Path | Contents |
 | --- | --- |
-| `src/liniennetz/` | Aufrufgraphen der Repos, Labels (welche Funktionen ein Fix ändert, welche Issues schwer sind), Karten K1–K4s, der Agent mit seinen Werkzeugen, die Auswertung |
-| `rig/` | Start und Prüfung des lokalen Modellservers, Nachtläufe |
-| `docs/g0-memo.md` | Ergebnis und Entscheidung |
-| `docs/runbook-phase0.md` | jeder Schritt der Messung, zum Nachmachen |
-| `docs/phase0-entscheidungen.md` | alle Entscheidungen zum Messstand |
-| `docs/superpowers/` | ursprüngliche Spec und Plan des Gesamtprojekts |
-| `docs/commit-hashes.md` | Zuordnung alter und neuer Commit-Hashes nach einer Bereinigung der History |
+| `src/liniennetz/` | call graphs of the repositories, labels (which functions a fix changes, which issues are hard), maps K1–K4s, the agent and its tools, the evaluation |
+| `rig/` | starting and checking the local model server, overnight runs |
+| `docs/g0-memo.md` | result and decision |
+| `docs/runbook-phase0.md` | every step of the measurement, to reproduce it |
+| `docs/phase0-entscheidungen.md` | all decisions about the measurement setup |
+| `docs/superpowers/` | original spec and plan of the overall project |
+| `docs/commit-hashes.md` | mapping of old to new commit hashes after the history was cleaned up |
 
-## Selbst ausprobieren
+## Try it
 
 ```bash
-uv sync --locked   # Umgebung genau nach uv.lock
-make test          # alle Tests, ohne GPU
+uv sync --locked   # environment exactly as in uv.lock
+make test          # all tests, no GPU needed
 ```
 
-Die Befehle der Messung zeigt `uv run liniennetz --help`. Eine vollständige Messung braucht eine GPU mit dem lokalen
-Server Strata und den Qwen4-Modelldateien und dauert rund einen Tag. Laufdaten, Karten und Repo-Kopien liegen nicht im
-Git (`data/phase0/`, `cache/`); das [Runbook](docs/runbook-phase0.md) baut sie neu auf.
+`uv run liniennetz --help` lists the commands of the measurement. A full measurement needs a GPU with the local server
+Strata and the Qwen4 model files, and takes about a day. Run data, maps and repository checkouts are not in git
+(`data/phase0/`, `cache/`); the [runbook](docs/runbook-phase0.md) explains how to rebuild them.
