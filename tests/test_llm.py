@@ -359,3 +359,15 @@ def test_token_counter_reports_a_broken_answer_as_server_down(serve, monkeypatch
     with pytest.raises(ServerDown, match="^Server antwortete fehlerhaft beim Zählen der Tokens") as caught:
         llama_token_counter(stub.url)("a b")
     assert f"{stub.url}/tokenize" in str(caught.value)
+
+
+def test_a_forced_call_names_its_tool_and_only_with_tools(serve):
+    # The last step of a run names antworte (dev pilot 2026-12-15); Strata honours a named tool_choice.
+    stub = serve(lambda method, path, request: (200, completion({"content": "x"})))
+    client = OpenAIClient(stub.url + "/v1")
+    client.chat(MESSAGES, tools=TOOLS, tool_choice="antworte")
+    client.chat(MESSAGES, tools=TOOLS)
+    client.chat(MESSAGES, tool_choice="antworte")
+    sent = [request for _, _, _, request in stub.requests]
+    assert sent[0]["tool_choice"] == {"type": "function", "function": {"name": "antworte"}}
+    assert "tool_choice" not in sent[1] and "tool_choice" not in sent[2]

@@ -57,7 +57,12 @@ class LLMReply:
 
 class LLMClient(Protocol):
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
-             max_tokens: int = 1024) -> LLMReply: ...
+             max_tokens: int = 1024, tool_choice: str | None = None) -> LLMReply: ...
+
+
+def tool_choice_kwargs(tool_choice: str | None) -> dict[str, str]:
+    """{"tool_choice": name} for a forced call, else nothing: a client that has no such parameter still works."""
+    return {"tool_choice": tool_choice} if tool_choice else {}
 
 
 class OpenAIClient:
@@ -85,10 +90,12 @@ class OpenAIClient:
                                          "chat_template_kwargs": {"enable_thinking": thinking}}
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
-             max_tokens: int = 1024) -> LLMReply:
+             max_tokens: int = 1024, tool_choice: str | None = None) -> LLMReply:
         request = {**self._fixed, "messages": messages, "max_tokens": max_tokens}
         if tools:
             request["tools"] = tools
+            if tool_choice:  # the name of the one tool the reply must call
+                request["tool_choice"] = {"type": "function", "function": {"name": tool_choice}}
         try:
             response = self._client.chat.completions.create(**request)
         except openai.APIConnectionError as error:  # the timeout included
@@ -124,8 +131,9 @@ class FakeLLM:
         self.calls: list[dict] = []
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
-             max_tokens: int = 1024) -> LLMReply:
-        self.calls.append({"messages": list(messages), "tools": tools})
+             max_tokens: int = 1024, tool_choice: str | None = None) -> LLMReply:
+        self.calls.append({"messages": list(messages), "tools": tools}
+                          | ({"tool_choice": tool_choice} if tool_choice else {}))
         if not self._replies:
             raise IndexError("FakeLLM hat keine Antworten mehr.")
         reply = self._replies.popleft()
@@ -149,7 +157,8 @@ class TextToolAdapter:
         self._inner = inner
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
-             max_tokens: int = 1024) -> LLMReply:
+             max_tokens: int = 1024, tool_choice: str | None = None) -> LLMReply:
+        # tool_choice has no effect here: the inner client gets no tools, only the messages ask for the tool
         messages = _as_text(messages)
         if not tools:
             return self._inner.chat(messages, tools=None, max_tokens=max_tokens)

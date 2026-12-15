@@ -8,9 +8,9 @@ from dataclasses import asdict, dataclass, fields
 from pathlib import Path
 from typing import Any
 
-from liniennetz.config import LLM_ERROR_LIMIT, MAPLESS, MAX_CONTEXT_TOKENS, MAX_STEPS
+from liniennetz.config import LLM_ERROR_LIMIT, MAPLESS, MAX_ANSWER_FUNCTIONS, MAX_CONTEXT_TOKENS, MAX_STEPS
 from liniennetz.data.tasks import Task
-from liniennetz.harness.llm import LLMClient, LLMReply, ServerDown
+from liniennetz.harness.llm import LLMClient, LLMReply, ServerDown, tool_choice_kwargs
 from liniennetz.harness.log import RunLogger
 from liniennetz.harness.tools import Toolbox
 from liniennetz.tokens import TokenCounter
@@ -19,6 +19,13 @@ _PROMPT_FILE = Path(__file__).parent / "prompts" / "system.md"
 _MAP_SEPARATOR = "\n---KARTE---\n"  # a line of its own between the general part and the map part
 _MAP_PLACEHOLDER = "{karte}"
 _HINT = "Bitte nutze ein Werkzeug oder `antworte`."
+# After a reply whose calls equal those of the reply before: at temperature 0 the same context draws the same calls
+# again, up to the step limit (dev pilot 2026-12-15: most runs without an answer ended in such a loop).
+_REPEAT = ("Diesen Aufruf hast du eben schon genauso gemacht; sein Ergebnis steht unverändert oben. Du hast noch {left} "
+           "Schritte. Kennst du die Stellen schon, rufe `antworte` auf; sonst lies eine Fundstelle mit `oeffne` oder "
+           "`springe` oder suche nach etwas anderem.")
+_LAST_STEP = (f"Das ist dein letzter Schritt. Rufe jetzt `antworte` auf, auch wenn du noch unsicher bist: höchstens "
+              f"{MAX_ANSWER_FUNCTIONS} Funktionen, die wahrscheinlichste zuerst, jede mit ihrem Pfad im Repository.")
 
 
 @dataclass(frozen=True)
@@ -109,7 +116,11 @@ def run_task(task: Task, box: Toolbox, map_text: str | None, llm: LLMClient, log
     reply, plus count of the texts appended after the reply; above cfg.max_context the run ends with budget. A
     failed call is no step, and LLM_ERROR_LIMIT of them in a row end the run with error; ServerDown passes
     through at once, so the log has no result. A reply without a tool call gets a hint; the tool calls of a reply
-    run in order up to the first final one. The log gets start, call, llm_error and tool events, then result.
+    run in order up to the first final one. Before the last step a user message asks for antworte, and that call
+    names antworte as its tool_choice; after a reply whose tool calls equal those of the reply before (same names and
+    argument texts, in any order and number), a user message says so and how many steps are left. Both are hinweis
+    events in the log; the call event of the forced step has tool_choice. The log gets start, call, llm_error, tool
+    and hinweis events, then result.
     The start event holds instance_id, condition, prompt_sha256, map_sha256 (SHA-256 of map_text, None without a
     map) and the entries of meta, such as git_commit and git_dirty from run_condition (Ruling 35).
     """
@@ -124,12 +135,14 @@ def run_task(task: Task, box: Toolbox, map_text: str | None, llm: LLMClient, log
     last_call, pending = 0, [system, task.problem_statement]  # pending: texts not in the token counts of a call
     steps = errors = prompt_tokens = completion_tokens = 0
     status = "no_answer"
+    last_calls: frozenset[tuple[str, str]] = frozenset()
     while steps < cfg.max_steps:
         if last_call + sum(map(count, pending)) > cfg.max_context:
             status = "budget"
             break
         try:
-            reply = llm.chat(messages, tools=tools)
+            forced = "antworte" if steps + 1 == cfg.max_steps else None  # the last step must give the answer list
+            reply = llm.chat(messages, tools=tools, **tool_choice_kwargs(forced))
         except ServerDown:
             raise
         except Exception as error:  # e.g. an HTTP 400 or 500 of the server: no step, but it counts
@@ -142,11 +155,16 @@ def run_task(task: Task, box: Toolbox, map_text: str | None, llm: LLMClient, log
         errors, steps = 0, steps + 1
         prompt_tokens += reply.prompt_tokens
         completion_tokens += reply.completion_tokens
-        logger.event("call", **_call_event(steps, reply))
+        logger.event("call", **_call_event(steps, reply, forced))
         added, final = _act(box, reply, steps, logger)
         if final:
             status = "ok"
             break
+        calls = frozenset((call.name, call.arguments) for call in reply.tool_calls)
+        if note := _note(bool(calls) and calls == last_calls, cfg.max_steps - steps):
+            logger.event("hinweis", step=steps, text=note)
+            added.append({"role": "user", "content": note})
+        last_calls = calls
         messages += added
         last_call, pending = reply.prompt_tokens + reply.completion_tokens, [m["content"] for m in added[1:]]
     answer = tuple(box.final_answer or ())  # set only by the final antworte
@@ -175,12 +193,22 @@ def _act(box: Toolbox, reply: LLMReply, step: int, logger: RunLogger) -> tuple[l
     return added, False
 
 
-def _call_event(step: int, reply: LLMReply) -> dict[str, Any]:
-    """Data of the call event: the reply as the client gave it, reasoning only if there is any."""
+def _note(repeated: bool, left: int) -> str | None:
+    """User message after a step with left steps to go: _LAST_STEP before the last one, else _REPEAT after a repeat."""
+    if left == 1:
+        return _LAST_STEP
+    return _REPEAT.format(left=left) if repeated and left > 1 else None
+
+
+def _call_event(step: int, reply: LLMReply, tool_choice: str | None = None) -> dict[str, Any]:
+    """Data of the call event: the reply as the client gave it, reasoning only if there is any, and the tool_choice
+    of a forced call."""
     event = {"step": step, "content": reply.content,
              "tool_calls": [{"id": c.id, "name": c.name, "arguments": c.arguments} for c in reply.tool_calls],
              "finish_reason": reply.finish_reason, "prompt_tokens": reply.prompt_tokens,
              "completion_tokens": reply.completion_tokens, "meta": reply.meta}
     if reply.reasoning is not None:
         event["reasoning"] = reply.reasoning
+    if tool_choice is not None:
+        event["tool_choice"] = tool_choice
     return event

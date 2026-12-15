@@ -254,3 +254,53 @@ def test_shipped_prompt_names_format_limits_and_the_map_steps():
     assert "`station`" not in general and "{karte}" not in with_map and "---KARTE---" not in general + with_map
     template = Path(agent.__file__).parent / "prompts" / "system.md"
     assert prompt_hash() == hashlib.sha256(template.read_bytes()).hexdigest()
+
+
+# After the dev pilot of 2026-12-15: at temperature 0 most runs without an answer repeated one call up to the limit.
+
+from liniennetz.harness.agent import _LAST_STEP, _REPEAT
+
+
+def _events(log, kind):
+    return [e for e in (json.loads(line) for line in log.read_text().splitlines()) if e["kind"] == kind]
+
+
+def test_the_last_step_asks_for_antworte_and_forces_it(tmp_path):
+    llm = FakeLLM([reply_tool("suche", {"text": "a"}), reply_tool("suche", {"text": "b"}), reply_tool("antworte", ANSWER)])
+    log = tmp_path / "r.jsonl"
+    res = run_task(TASK, make_box(False), None, llm, RunLogger(log), RunConfig("K0", max_steps=3), words)
+    assert (res.status, res.steps) == ("ok", 3)
+    assert [call.get("tool_choice") for call in llm.calls] == [None, None, "antworte"]
+    assert llm.calls[2]["messages"][-1] == {"role": "user", "content": _LAST_STEP}
+    assert "höchstens 10 Funktionen" in _LAST_STEP and "Karte" not in _LAST_STEP and "Station" not in _LAST_STEP
+    assert [e.get("tool_choice") for e in _events(log, "call")] == [None, None, "antworte"]
+    assert [(e["step"], e["text"]) for e in _events(log, "hinweis")] == [(2, _LAST_STEP)]
+
+
+def test_a_reply_that_repeats_the_calls_before_gets_a_note_with_the_steps_left(tmp_path):
+    y = ToolCall("c2", "suche", '{"text": "y"}')
+    replies = [reply_tool("suche", {"text": "x"}), reply_tool("suche", {"text": "x"}),   # 2 repeats 1
+               reply_tool("suche", {"text": "y"}), LLMReply(None, (y, y), 100, 10),     # 4 repeats 3 (copies count once)
+               LLMReply("Ich lese weiter.", (), 100, 10), LLMReply("Ich lese weiter.", (), 100, 10),  # text: no repeat
+               reply_tool("antworte", ANSWER)]
+    log = tmp_path / "r.jsonl"
+    res = run_task(TASK, make_box(False), None, llm := FakeLLM(replies), RunLogger(log), RunConfig("K0", max_steps=8),
+                   words)
+    assert (res.status, res.steps) == ("ok", 7)
+    notes = [(e["step"], e["text"]) for e in _events(log, "hinweis")]
+    assert notes == [(2, _REPEAT.format(left=6)), (4, _REPEAT.format(left=4))]
+    assert "noch 6 Schritte" in notes[0][1] and not notes[0][1].startswith("Fehler:")
+    # the note follows the tool results of its step, the tool results stay as they are
+    third = llm.calls[2]["messages"]
+    assert third[-2]["role"] == "tool" and third[-1] == {"role": "user", "content": _REPEAT.format(left=6)}
+    assert all("tool_choice" not in call for call in llm.calls)
+
+
+def test_the_same_notes_in_every_condition(tmp_path):
+    for condition, map_text in (("K0", None), ("K4", "KARTE")):
+        llm = FakeLLM([reply_tool("suche", {"text": "x"})] * 4)
+        log = tmp_path / f"{condition}.jsonl"
+        res = run_task(TASK, make_box(map_text is not None), map_text, llm, RunLogger(log), RunConfig(condition, max_steps=4),
+                       words)
+        assert (res.status, res.steps) == ("no_answer", 4)  # a forced call that is no antworte changes nothing else
+        assert [e["text"] for e in _events(log, "hinweis")] == [_REPEAT.format(left=2), _LAST_STEP]

@@ -33,7 +33,7 @@ from liniennetz.graph.build import build_graph
 from liniennetz.graph.model import CodeGraph
 from liniennetz.harness.agent import RunConfig, RunResult, prompt_hash, run_task
 from liniennetz.harness.llm import (LLMClient, LLMReply, OpenAIClient, ServerDown, TextToolAdapter,
-                                    llama_token_counter)
+                                    llama_token_counter, tool_choice_kwargs)
 from liniennetz.harness.log import RunLogger
 from liniennetz.harness.position import PositionTracker
 from liniennetz.harness.tools import Toolbox
@@ -367,9 +367,10 @@ class Meter:
         self.seconds = 0.0
         self.prompt_tokens = self.completion_tokens = 0
 
-    def chat(self, messages: list[dict], tools: list[dict] | None = None, max_tokens: int = 1024) -> LLMReply:
+    def chat(self, messages: list[dict], tools: list[dict] | None = None, max_tokens: int = 1024,
+             tool_choice: str | None = None) -> LLMReply:
         start = time.perf_counter()
-        reply = self._llm.chat(messages, tools=tools, max_tokens=max_tokens)
+        reply = self._llm.chat(messages, tools=tools, max_tokens=max_tokens, **tool_choice_kwargs(tool_choice))
         self.seconds += time.perf_counter() - start
         self.prompt_tokens += reply.prompt_tokens
         self.completion_tokens += reply.completion_tokens

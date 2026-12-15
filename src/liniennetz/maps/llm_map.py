@@ -12,7 +12,7 @@ from pathlib import Path
 
 from liniennetz.config import SELECTION_BATCH_TOKENS, SUMMARY_FILE_TOKENS, SUMMARY_MAX_TOKENS
 from liniennetz.graph.model import CodeGraph
-from liniennetz.harness.llm import LLMClient, LLMReply
+from liniennetz.harness.llm import LLMClient, LLMReply, tool_choice_kwargs
 from liniennetz.maps.model import choose_k
 from liniennetz.tokens import TokenCounter, truncate_to_tokens
 
@@ -113,8 +113,8 @@ class _TokenTally:
         self.prompt_tokens = self.completion_tokens = 0
 
     def chat(self, messages: list[dict], tools: list[dict] | None = None,
-             max_tokens: int = 1024) -> LLMReply:
-        reply = self._llm.chat(messages, tools=tools, max_tokens=max_tokens)
+             max_tokens: int = 1024, tool_choice: str | None = None) -> LLMReply:
+        reply = self._llm.chat(messages, tools=tools, max_tokens=max_tokens, **tool_choice_kwargs(tool_choice))
         self.prompt_tokens += reply.prompt_tokens
         self.completion_tokens += reply.completion_tokens
         return reply

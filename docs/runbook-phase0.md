@@ -586,6 +586,9 @@ Nach einer Änderung am Kartenformat werden die Karten darum neu gebaut (Abschni
    - `oeffne`, `station` und `springe` kürzen jede Zeile nach 500 Zeichen (`…[gekürzt]`); `springe` nennt die Funde
      von Jedi nach Pfad und Zeile sortiert.
    - Im Textprotokoll (`--tool-protocol text`) gilt auch `{"name": …, "arguments": {…}}` als Werkzeugaufruf.
+   - Wiederholt eine Antwort genau die Aufrufe der vorigen, folgt ein Hinweis mit den übrigen Schritten; vor dem
+     letzten Schritt fordert ein Hinweis `antworte`, und dieser Aufruf nennt `antworte` als `tool_choice` (Ruling 77).
+     Beide stehen als `hinweis`-Ereignis im Protokoll.
 
    **503-Antworten** stehen in keinem JSONL-Protokoll: Ein 503 ist ein Serverausfall, `run` löscht das unfertige
    Protokoll der Aufgabe und endet mit Exit-Code 2. Gezählt werden sie im Protokoll von `night.sh`, nicht im
