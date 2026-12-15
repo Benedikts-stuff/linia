@@ -2,7 +2,7 @@
 
 Stand 2026-12-15. Messstand eingefroren auf Commit 06a4d8c, Vorregistrierung 942c9cd. Qwen4-35B-A3B
 (GSQ-RCO IQ3_XXS trunk40) auf Strata a72b5ff (0.1.75.2), deterministisch, Temperatur 0, ein Slot.
-Alle Zahlen stehen ausführlich in den Memo-Notizen (`~/liniennetz-rig/memo-notizen.md`).
+Alle Zahlen stehen ausführlich in den Arbeitsnotizen ([`phase0-notizen.md`](phase0-notizen.md)).
 
 ## Urteil: stopp
 
@@ -37,12 +37,13 @@ Treffer gewertet +1,25; Acc@10 statt Acc@5 +1,79; strenge Lesart ohne die Nachsi
   Fix-Funktionen als Station: K1 11, K3 41, K4 6; mindestens eine: 21 / 93 / 27. Der Offline-Vortest (K4 deckt mehr
   ab als K1) ist bestanden.
 - **Die Nähe wird nicht in Treffer umgesetzt.** Auf den 96 Aufgaben, die nur K4 abdeckt, trifft K4 52-mal, K1 54-mal.
-- **Jede Karte hilft etwa gleich, ihr Inhalt kaum.** Auf den 150 K0-Aufgaben: K0 79, K1 88, K3 85, K4 87 Treffer.
+- **Jede Karte hilft etwa gleich, ihr Inhalt kaum.** Auf den 150 K0-Aufgaben: K0 79, K1 88, K3 85, K4 87 Treffer
+  (nicht signifikant; K1 gegen K0 p 0,064).
   Auch wo eine Karte die Fix-Funktion als Station zeigt (K3, 108 Fix-Stationen), steht sie nicht öfter in den Top 5
   (K3 73, K1 71, K4 69). Das Modell nutzt die Karte (station in 80 % der K4-Läufe, meist ab Schritt 1), findet die
   Lösung aber über die Textsuche (~15 suche gegen 2,3 station je Lauf).
-- **Engpass ist das Auswählen.** Die Fix-Funktionen kommen in K1 und K4 gleich oft im Lauf vor (~80 %) und werden
-  gleich oft nicht genannt (~21 %).
+- **Vermutlich liegt der Engpass beim Auswählen** (unsicher). Die Fix-Funktionen kommen in K1 und K4 gleich oft im
+  Lauf vor (~80 %) und werden gleich oft nicht genannt (~21 %).
 
 ## Abdeckung, Labels und Dev-Pilot
 
@@ -73,7 +74,7 @@ Treffer gewertet +1,25; Acc@10 statt Acc@5 +1,79; strenge Lesart ohne die Nachsi
 ## K4s
 
 K4s − K4 = 0,00 ist kaum aussagekräftig: 262 der 280 K4s-Karten sind textgleich mit K4, und bei Temperatur 0 laufen
-diese identisch. Informativ sind nur 18 Aufgaben (5:5).
+diese identisch. Informativ sind nur 18 Aufgaben (je 5 Treffer, 1:1 diskordant).
 
 ## Abweichungen vom Plan
 
@@ -91,8 +92,10 @@ diese identisch. Informativ sind nur 18 Aufgaben (5:5).
   /usr/local/cuda-13.4; memlock unlimited (prlimit auf den Prozess, der Strata startet).
 - Reparaturen von Werkzeugaufrufen: 17 („damaged JSON array argument was read as written“) über alle Server-Logs.
 - Testläufe: 0 Ausfälle, 0 Neustarts, 0 `engine_error`, keine [WARN]/[FAIL] der Bereitschaftsprüfungen.
-- Drei Läufe ohne Antwort, weil der erzwungene letzte Schritt leer zurückkam (finish stop, weder Text noch Aufruf):
-  K1 mypy-10361, K3 pandas-54166, dvc-1992; als Fehltreffer gezählt.
+- Sechs Läufe ohne gewertete Antwort, alle als Fehltreffer gezählt: Drei Mal kam der erzwungene letzte Schritt leer
+  zurück (finish stop, weder Text noch Aufruf; K1 mypy-10361, K3 pandas-54166, dvc-1992), zwei Mal rief K0 dort
+  `antworte` ohne Funktionsliste auf (conan-12086, mypy-15624), und K3 mypy-10415 lief nach sechs Schritten mit je
+  rund 40 parallelen Suchen über das Kontextbudget.
 - Bei jedem Start die Warnung zu RLIMIT_RTTIME; kein Abbruch beobachtet.
 - PLE-Frage: Die Konfiguration nutzt Shard 2 von UD-IQ4_XS als `--ple-gguf`; das Strata-README lädt für GSQ-RCO
   eine eigene ngram-Datei. Eingefroren ist die Konfiguration; gleich für alle Bedingungen.
@@ -108,7 +111,7 @@ weil K3 nur +2,5 vor K1 und +2,1 vor K4 liegt, beides nicht signifikant.
 ## Nachtrag: Dev-Test einer Prompt-Variante (nach dem Urteil)
 
 Hypothese: Der Prompt stellt Stationen als „wichtige Funktionen“ dar, und das Modell nutzt ihre Nachbarn nicht. Eine
-vorab festgelegte Variante (Branch `dev-prompt-orientierung`, afda525) erklärt Stationen als Orientierungspunkte mit
+vorab festgelegte Variante (Tag `dev-prompt-orientierung`, afda525) erklärt Stationen als Orientierungspunkte mit
 dem Ziel meist in ihrer Nähe und verlangt, Aufrufern und Aufgerufenen mit `springe` zu folgen. Nur K1 und K4 auf den
 100 Dev-Aufgaben, gepaart gegen Pilot 3; explorativ, Phase 0 bleibt davon unberührt.
 
